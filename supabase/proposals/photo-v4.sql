@@ -4,9 +4,10 @@ begin;
 -- Existing member, update and delete restrictions remain in force.
 alter policy storage_restore_read on storage.objects using (
  bucket_id <> 'love-photos' or ((select public.is_love_member()) and
-  (nullif(storage.operation(),'') is null or storage.allow_any_operation(array[
-   'object.get_authenticated','object.get_authenticated_info','object.head_authenticated_info','object.upload'
-  ])) and (
+  (nullif(storage.operation(),'') is null or storage.allow_any_operation(array['object.upload']) or
+   (name not like '_thumb/%' and storage.allow_any_operation(array[
+   'object.get_authenticated','object.get_authenticated_info','object.head_authenticated_info'
+  ]))) and (
   exists (select 1 from public.daily_checkins d where nullif(d.photo_path,'') is not null
           and (d.photo_path = name or '_thumb/v1/' || d.photo_path || '.webp' = name))
   or exists (select 1 from public.spot_checkins s where nullif(s.photo_path,'') is not null
@@ -30,7 +31,7 @@ create index if not exists daily_photo_path_v4_idx on public.daily_checkins(phot
 create index if not exists spot_photo_path_v4_idx on public.spot_checkins(photo_path) where nullif(photo_path,'') is not null;
 
 -- SECURITY INVOKER keeps both business and Storage RLS active. No path comes from the caller.
-create function public.love_photo_metadata_v4(daily_ids uuid[], spot_ids uuid[])
+create or replace function public.love_photo_metadata_v4(daily_ids uuid[], spot_ids uuid[])
 returns table(kind text, record_id uuid, photo_path text, photo_url text, author_id uuid,
               original jsonb, thumbnail jsonb)
 language sql stable security invoker set search_path='' as $$

@@ -8,6 +8,14 @@ export const STORAGE_READ='/storage/v1/object/authenticated/love-photos/';
 export const STORAGE_WRITE='/storage/v1/object/love-photos/';
 export const thumbnailPath=path=>'_thumb/v1/'+path+'.webp';
 
+// Resolve and authorize the record with the user's session before reading bytes.
+export function readAuthorizedPhoto(path,options={},stage='STORAGE_PHOTO'){
+ const key=process.env.LOVE_PHOTO_STORAGE_READ_KEY;
+ if(!key)throw new ApiError(503,'私人照片服务尚未配置','PHOTO_STORAGE_CONFIG');
+ const credentials=key.startsWith('sb_secret_')?{apikey:key}:{apikey:key,Authorization:'Bearer '+key};
+ return upstream(STORAGE_READ+path,null,{...options,redirect:'error',headers:{...options.headers,...credentials}},stage);
+}
+
 export function storagePath(path){
  if(typeof path!=='string'||path.length>1024||path.startsWith('_thumb/')||path.split('/').some(s=>!s||s==='.'||s==='..')||/[\\\x00-\x1f?#]/.test(path))return null;
  return path.split('/').map(encodeURIComponent).join('/');

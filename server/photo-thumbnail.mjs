@@ -2,7 +2,7 @@ import {privateResponse,authenticate,csrf,upstream,ApiError,failure} from './ses
 import {measure,withDiagnostics} from './diagnostics.mjs';
 import {requirePreviewWriteTarget} from './storage-target.mjs';
 import {storageThumbnail} from './storage-thumbnail.mjs';
-import {UUID,photoRows,storagePath,storageRepresentation,thumbnailPath,STORAGE_READ,STORAGE_WRITE} from './storage-photos.mjs';
+import {UUID,photoRows,storagePath,storageRepresentation,thumbnailPath,readAuthorizedPhoto,STORAGE_WRITE} from './storage-photos.mjs';
 
 export async function photoThumbnailHandler(req,res){return withDiagnostics(res,async()=>{
  privateResponse(res);
@@ -21,7 +21,7 @@ export async function photoThumbnailHandler(req,res){return withDiagnostics(res,
   const asset=storageRepresentation(row,'thumbnail');
   if(asset?.variant==='thumbnail')return res.status(200).json({ready:true});
   if(!asset||asset.size>10*1024*1024)throw new ApiError(503,'原图信息异常','MEDIA_METADATA');
-  const source=await upstream(STORAGE_READ+path,token,{headers:{'Accept-Encoding':'identity'}},'STORAGE_ORIGINAL');
+  const source=await readAuthorizedPhoto(path,{headers:{'Accept-Encoding':'identity'}},'STORAGE_ORIGINAL');
   if(source.status!==200||Number(source.headers.get('Content-Length'))!==asset.size||source.headers.get('Content-Type')?.split(';')[0]!==asset.type||source.headers.get('ETag')!==`"${asset.version}"`){
    await source.body?.cancel();
    throw new ApiError(503,'原图读取失败，记录和原图已保留','MEDIA_SOURCE_UNAVAILABLE');
