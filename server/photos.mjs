@@ -1,13 +1,14 @@
 import {Readable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
-import {privateResponse,authenticate,upstream,ApiError,failure} from './session.mjs';
+import {privateResponse,authenticate,sessionCredentials,upstream,ApiError,failure} from './session.mjs';
 import {storageThumbnail} from './storage-thumbnail.mjs';
 import {measure,withDiagnostics} from './diagnostics.mjs';
+import {MAX_THUMBNAIL_BYTES,readAuthorizedPhoto,photoRows,storageRepresentation} from './storage-photos.mjs';
 
 const MAX_PHOTO_BYTES=20*1024*1024;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const IMAGE_TYPES=['image/jpeg','image/png','image/webp'];
-const PHOTO_PARAMS=['source','id','kind','variant'];
+const PHOTO_PARAMS=['source','id','kind','variant','stored'];
 const STORAGE_TAG=/^"([A-Za-z0-9._-]{1,128})"$/;
 
 export function sourcePath(row){
@@ -20,7 +21,7 @@ export function sourcePath(row){
   if(!match)throw new ApiError(404,'历史照片来源不支持','PHOTO_SOURCE');
   try{path=decodeURIComponent(match[1]);}catch{throw new ApiError(404,'历史照片路径异常','PHOTO_SOURCE');}
  }
- if(typeof path!=='string'||path.length>1024||path.split('/').some(p=>!p||p==='.'||p==='..')||/[\\\x00-\x1f?#]/.test(path)){
+ if(typeof path!=='string'||path.length>1024||path.startsWith('_thumb/')||path.split('/').some(p=>!p||p==='.'||p==='..')||/[\\\x00-\x1f?#]/.test(path)){
   throw new ApiError(404,'历史照片路径异常','PHOTO_SOURCE');
  }
  return path.split('/').map(encodeURIComponent).join('/');
@@ -33,7 +34,9 @@ function photoInput(req){
     searchParams.get('source')!=='legacy'||!UUID.test(id||'')||!['daily','spot'].includes(kind)||!['thumbnail','original'].includes(variant)){
   throw new ApiError(400,'照片参数不正确，请刷新页面','MEDIA_INPUT');
  }
- return {id,table:kind==='daily'?'daily_checkins':'spot_checkins',variant};
+ const stored=searchParams.get('stored');
+ if(stored!==null&&stored!=='1')throw new ApiError(400,'照片参数不正确','MEDIA_INPUT');
+ return {id,kind,variant,stored:stored==='1'};
 }
 
 function upstreamStatus(response,{storage=false}={}){
@@ -77,13 +80,23 @@ export function photoHandler(req,res){return withDiagnostics(res,async()=>{
  try{
   if(req.method!=='GET')throw new ApiError(405,'请求方式不支持','MEDIA_METHOD');
   if(req.headers['sec-fetch-site']==='cross-site')throw new ApiError(403,'请求来源验证失败','CSRF_REJECTED');
-  const {id,table,variant}=photoInput(req);
-  const {access_token:token}=await authenticate(req,res);
-  const record=await upstream(`/rest/v1/${table}?id=eq.${id}&select=photo_url,photo_path&limit=1`,token,{},'BUSINESS');
-  upstreamStatus(record);
-  const rows=await record.json();
-  if(rows.length!==1)throw new ApiError(404,'照片记录不存在','MEDIA_NOT_FOUND');
-  const path=sourcePath(rows[0]);
+  const {id,kind,variant,stored}=photoInput(req);
+  let path;
+  if(stored){
+   const session=await sessionCredentials(req,res);
+   const [row]=await photoRows([{id,kind}],session.access_token);
+   const asset=row&&storageRepresentation(row,variant);
+   if(asset?.variant!==variant)throw new ApiError(404,'照片不存在或已无权访问','MEDIA_NOT_FOUND');
+   path=asset.path;
+  }else{
+   const {access_token:token}=await authenticate(req,res);
+   const table=kind==='daily'?'daily_checkins':'spot_checkins';
+   const record=await upstream(`/rest/v1/${table}?id=eq.${id}&select=photo_url,photo_path&limit=1`,token,{},'BUSINESS');
+   upstreamStatus(record);
+   const rows=await record.json();
+   if(rows.length!==1)throw new ApiError(404,'照片记录不存在','MEDIA_NOT_FOUND');
+   path=sourcePath(rows[0]);
+  }
 
   // Revalidate the site's IndexedDB entry inside this handler. An HTTP cache
   // must not answer the browser's conditional request before authentication.
@@ -91,7 +104,7 @@ export function photoHandler(req,res){return withDiagnostics(res,async()=>{
   const validator=photoValidator(requestTag,variant);
   const headers={'Accept-Encoding':'identity'};
   if(validator.sourceTag)headers['If-None-Match']=validator.sourceTag;
-  source=await upstream('/storage/v1/object/authenticated/love-photos/'+path,token,{
+  source=await readAuthorizedPhoto(path,{
    headers,signal:AbortSignal.timeout(45000)
   },'LEGACY_STORAGE');
   if(source.status===304&&validator.sourceTag){
@@ -106,7 +119,8 @@ export function photoHandler(req,res){return withDiagnostics(res,async()=>{
    res.setHeader('ETag',etag);
    if(etag===requestTag)return res.status(204).end();
   }
-  if(variant==='original'){
+  if(stored&&variant==='thumbnail'&&(details.type!=='image/webp'||details.size>MAX_THUMBNAIL_BYTES))throw new ApiError(503,'缩略图格式或大小异常','MEDIA_FORMAT');
+  if(stored||variant==='original'){
    return await writePhoto(res,Readable.fromWeb(source.body),{...details,variant});
   }
 

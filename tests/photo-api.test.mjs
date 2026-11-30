@@ -11,6 +11,7 @@ const RECORD='10000000-0000-4000-8000-000000000001';
 const PATH='/api/photo?source=legacy&id='+RECORD;
 process.env.SUPABASE_URL='https://test.supabase.co';
 process.env.SUPABASE_PUBLISHABLE_KEY='public-test';
+process.env.LOVE_PHOTO_STORAGE_READ_KEY='sb_secret_synthetic_test';
 process.env.LOVE_SESSION_SECRET='test-only-session-secret-at-least-32-characters';
 const issued={setHeader(name,value){this.cookie=value.split(';')[0];}};
 setSession(issued,{access_token:'synthetic-user-token',refresh_token:'synthetic-private-refresh'});
@@ -28,13 +29,19 @@ async function fixture(run){
  });
  globalThis.fetch=async(url,options)=>{
   calls.push({url,options});
-  assert.equal(options.headers.Authorization,'Bearer synthetic-user-token');
+  if(!url.includes('/storage/'))assert.equal(options.headers.Authorization,'Bearer synthetic-user-token');
   if(url.endsWith('/auth/v1/user'))return Response.json({id:USER});
   if(url.includes('/profiles?'))return Response.json(member?[{id:USER,role:'pengpeng'}]:[]);
   if(url.includes('/daily_checkins?')||url.includes('/spot_checkins?')){
    return Response.json(attached?[{photo_path:'historical/private-preview-image.jpg'}]:[]);
   }
-  assert.match(url,/\/storage\/v1\/object\/authenticated\/love-photos\/historical\/private-preview-image\.jpg$/);
+  if(url.endsWith('/rest/v1/rpc/love_photo_metadata_v4')){
+   return Response.json(member&&attached?[{photo_path:'historical/private-preview-image.jpg',thumbnail:{type:'image/webp',size:15,tag:'thumb-v1'}}]:[]);
+  }
+  assert.match(url,/\/storage\/v1\/object\/authenticated\/love-photos\/(?:_thumb\/v1\/)?historical\/private-preview-image\.jpg(?:\.webp)?$/);
+  assert.equal(options.headers.apikey,'sb_secret_synthetic_test');
+  assert.equal(options.headers.Authorization,undefined);
+  assert.equal(options.redirect,'error');
   assert.equal(options.headers.Range,undefined);
   assert.equal(options.method??'GET','GET');
   if(storageStatus)return new Response(null,storageStatus);
@@ -54,6 +61,7 @@ async function fixture(run){
   });
   assert(!logs.join('\n').includes('synthetic-user-token'));
   assert(!logs.join('\n').includes('synthetic-private-refresh'));
+  assert(!logs.join('\n').includes('sb_secret_synthetic_test'));
   assert(!logs.join('\n').includes('private-preview-image.jpg'));
  }finally{
   globalThis.fetch=nativeFetch;
@@ -74,6 +82,31 @@ test('the private original route streams a complete large file using one Storage
   assert.equal(response.headers.get('Cache-Control'),'private, no-store');
   assert.equal(response.headers.get('X-Media-Variant'),'original');
   assert.deepEqual(Buffer.from(await response.arrayBuffer()),bytes);
+  assert.equal(f.storageCalls().length,1);
+ });
+});
+
+test('the stored-thumbnail route downloads only the saved WebP and fails closed without its server key',async()=>{
+ await fixture(async f=>{
+  const bytes=Buffer.from('persisted bytes');
+  f.image({bytes,type:'image/webp',tag:'"thumb-v1"'});
+  const request=PATH+'&variant=thumbnail&stored=1';
+  const response=await f.get(request);
+  assert.equal(response.status,200);
+  assert.equal(response.headers.get('X-Media-Variant'),'thumbnail');
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()),bytes);
+  assert.equal(f.storageCalls().length,1);
+  assert.match(f.storageCalls()[0].url,/_thumb\/v1\/historical\/private-preview-image\.jpg\.webp$/);
+  const configured=process.env.LOVE_PHOTO_STORAGE_READ_KEY;
+  try{
+   delete process.env.LOVE_PHOTO_STORAGE_READ_KEY;
+   const unavailable=await f.get(request);
+   assert.equal(unavailable.status,503);
+   assert.equal((await unavailable.json()).code,'PHOTO_STORAGE_CONFIG');
+   assert.equal(f.storageCalls().length,1);
+  }finally{process.env.LOVE_PHOTO_STORAGE_READ_KEY=configured;}
+  f.revoke();
+  assert.equal((await f.get(request)).status,404);
   assert.equal(f.storageCalls().length,1);
  });
 });

@@ -21,6 +21,7 @@ function createLovePhotoCache({factory,name='love-private-photos-v1',limit=200*1
   catch(error){try{tx.abort();}catch{}await finished.catch(()=>{});throw error;}
  }
  const remove=(stores,id)=>{stores.meta.delete(id);stores.photos.delete(id);};
+ const evictFirst=(a,b)=>Number(a.variant==='thumbnail')-Number(b.variant==='thumbnail')||a.lastAccess-b.lastAccess;
  return {
   async ticket(){try{return await transaction(async s=>(await request(s.control.get('generation')))?.value||0);}catch{return null;}},
   async get(id){try{return await transaction(async s=>{
@@ -35,7 +36,7 @@ function createLovePhotoCache({factory,name='love-private-photos-v1',limit=200*1
     const generation=(await request(s.control.get('generation')))?.value||0;if(generation!==ticket)return false;
     const rows=await request(s.meta.getAll());let total=0;const keep=[];
     for(const row of rows){if(row.id===meta.id||row.expiresAt<=now()||(row.account===meta.account&&row.ref===meta.ref)){remove(s,row.id);}else{keep.push(row);total+=row.size;}}
-    keep.sort((a,b)=>a.lastAccess-b.lastAccess);
+    keep.sort(evictFirst);
     while(total+blob.size>limit&&keep.length){const row=keep.shift();remove(s,row.id);total-=row.size;}
     s.meta.put({...meta,size:blob.size,createdAt:now(),expiresAt:now()+ttl,lastAccess:now()});s.photos.put({id:meta.id,blob});return true;
    });}
@@ -48,7 +49,7 @@ function createLovePhotoCache({factory,name='love-private-photos-v1',limit=200*1
   async remove(id){try{await transaction(async s=>remove(s,id));}catch{}},
   // Pagination is not proof of deletion. Only expiry or an explicit server-confirmed ref is pruned here.
   async prune(account,{removeRefs=[]}={}){try{const refs=new Set(removeRefs);await transaction(async s=>{for(const row of await request(s.meta.getAll()))if(row.expiresAt<=now()||(row.account===account&&refs.has(row.ref)))remove(s,row.id);});}catch{}},
-  async trim(target=limit){try{await transaction(async s=>{const rows=await request(s.meta.getAll());let total=rows.reduce((n,r)=>n+r.size,0);rows.sort((a,b)=>a.lastAccess-b.lastAccess);for(const row of rows)if(row.expiresAt<=now()||total>target){remove(s,row.id);total-=row.size;}});}catch{}},
+  async trim(target=limit){try{await transaction(async s=>{const rows=await request(s.meta.getAll());let total=rows.reduce((n,r)=>n+r.size,0);rows.sort(evictFirst);for(const row of rows)if(row.expiresAt<=now()||total>target){remove(s,row.id);total-=row.size;}});}catch{}},
   async clear(){try{return await transaction(async s=>{const value=((await request(s.control.get('generation')))?.value||0)+1;s.meta.clear();s.photos.clear();s.control.put({id:'generation',value});return value;});}catch{return null;}},
   async stats(){try{return await transaction(async s=>{const rows=await request(s.meta.getAll());return {count:rows.length,bytes:rows.reduce((n,r)=>n+r.size,0),available:true};})||{count:0,bytes:0,available:false};}catch{return {count:0,bytes:0,available:false};}}
  };
