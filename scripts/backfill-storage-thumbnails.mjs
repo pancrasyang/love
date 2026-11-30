@@ -46,8 +46,8 @@ async function backfill(row,table){
  if(bytes.length!==length)throw Error('Truncated original');
  const thumb=await storageThumbnail(bytes,{allowLarger:true});
  if(!thumb)throw Error('Thumbnail encoding failed');
- const matches=await json(`/rest/v1/${table}?select=id&id=eq.${row.id}&photo_path=eq.${encodeURIComponent('"'+row.photo_path.replace(/["\\]/g,'\\$&')+'"')}`);
- if(!matches.length){counts.skipped++;return;}
+ const [current]=await json(`/rest/v1/${table}?select=photo_path&id=eq.${row.id}`);
+ if(current?.photo_path!==row.photo_path){counts.skipped++;return;}
  const upload=await request(STORAGE_WRITE+derived,{method:'POST',headers:{'Content-Type':'image/webp','x-upsert':'false','cache-control':'no-store'},body:thumb});
  await upload.body?.cancel();
  if(upload.ok)counts.written++;
@@ -61,8 +61,8 @@ try{
  for(const table of ['daily_checkins','spot_checkins']){
   let after='';
   for(;;){
-   const rows=await json(`/rest/v1/${table}?select=id,photo_path&and=(photo_path.not.is.null,photo_path.neq.%22%22)&order=id.asc&limit=100${after?'&id=gt.'+after:''}`);
-   for(const row of rows){try{await backfill(row,table);}catch{counts.errors++;}}
+   const rows=await json(`/rest/v1/${table}?select=id,photo_path&photo_path=not.is.null&order=id.asc&limit=100${after?'&id=gt.'+after:''}`);
+   for(const row of rows.filter(row=>row.photo_path)){try{await backfill(row,table);}catch{counts.errors++;}}
    if(rows.length<100)break;
    after=rows.at(-1).id;
   }

@@ -19,7 +19,6 @@ const photoCache=createLovePhotoCache();
 const photoJobs=new Map();
 const photoBindings=new Map();
 const PHOTO_READ_TIMEOUT=60000;
-const PHOTO_DIRECT_TIMEOUT=10000;
 const PHOTO_CONCURRENCY=4;
 const MAX_PHOTO_SIZE=20*1024*1024;
 const MAX_THUMBNAIL_SIZE=512*1024;
@@ -31,7 +30,7 @@ let photoOwner=null;
 let photoPaused=true;
 let photoActive=0,photoBatch=null,photoBatchTimer=null,photoWaiters=[];
 function newPhotoMetrics(){
- return {startedAt:Date.now(),requests:0,metadataRequests:0,bodyRequests:0,bodyBytes:0,cacheHits:0,cacheMisses:0,cacheWriteFailures:0,failures:0,firstPhotoMs:null,firstViewportMs:null,originalMs:[],thumbnailMs:[],metadataMs:[],storageMs:[],directFallbacks:0};
+ return {startedAt:Date.now(),requests:0,metadataRequests:0,bodyRequests:0,bodyBytes:0,cacheHits:0,cacheMisses:0,cacheWriteFailures:0,failures:0,firstPhotoMs:null,firstViewportMs:null,originalMs:[],thumbnailMs:[],metadataMs:[],storageMs:[]};
 }
 let photoLoadMetrics=newPhotoMetrics();
 window.getPhotoLoadMetrics=()=>{
@@ -122,17 +121,10 @@ function photoError(message,code,status){
  return Object.assign(new Error(message),{code,status});
 }
 
-function acceptsStorage(origin){
- try{const u=new URL(origin);return u.protocol==='https:'&&u.origin===origin&&u.hostname.endsWith('.supabase.co');}catch{return false;}
-}
-
 function validPhotoAsset(asset){
  const limit=asset?.variant==='thumbnail'?MAX_THUMBNAIL_SIZE:MAX_PHOTO_SIZE;
- return typeof asset?.path==='string'&&asset.path.split('/').every(part=>{
-  try{const value=decodeURIComponent(part);return value&&value!=='.'&&value!=='..'&&!/[\\/?#\x00-\x1f]/.test(value);}catch{return false;}
- })&&
-  ['original','thumbnail'].includes(asset.variant)&&IMAGE_TYPES.includes(asset.type)&&(asset.variant!=='thumbnail'||asset.type==='image/webp')&&
-  Number.isSafeInteger(asset.size)&&asset.size>0&&asset.size<=limit&&/^[A-Za-z0-9._-]{1,128}$/.test(asset.version);
+ return ['original','thumbnail'].includes(asset?.variant)&&IMAGE_TYPES.includes(asset.type)&&(asset.variant!=='thumbnail'||asset.type==='image/webp')&&
+  Number.isSafeInteger(asset.size)&&asset.size>0&&asset.size<=limit&&typeof asset.version==='string'&&/^[A-Za-z0-9._-]{1,128}$/.test(asset.version);
 }
 
 function photoVisible(job){
@@ -185,7 +177,6 @@ async function verifyVisiblePhotos(){
    throw photoError('照片核验暂时失败，请重试',body.code,response.status);
   }
   if(!Array.isArray(body.results)||body.results.length!==jobs.length)throw photoError('照片信息格式异常','MEDIA_METADATA');
-  const storage=acceptsStorage(body.storage?.origin)&&typeof body.storage.key==='string'?body.storage:null;
   for(const [index,job] of jobs.entries()){
    if(!photoIsCurrent(job)||job.state!=='checking')continue;
    const asset=body.results[index];
@@ -195,7 +186,7 @@ async function verifyVisiblePhotos(){
     showPhotoFailure(job,photoError('照片不存在或已无权访问','MEDIA_NOT_FOUND',404));
     continue;
    }
-   job.asset={...asset,storage};job.state='idle';
+   job.asset=asset;job.state='idle';
   }
  }catch(error){
   if(isCurrent(epoch)&&photoBatch===controller)for(const job of jobs){
@@ -237,45 +228,27 @@ async function readStoredAsset(job,controller,ticket,saved){
   return {blob:saved.blob,etag:version};
  }
  photoLoadMetrics.cacheMisses++;
- let response;
  const began=Date.now(),metrics=photoLoadMetrics;
  try{
-  if(asset.storage){
-   const {data:{session},error}=await sb.auth.getSession();
-   if(controller.signal.aborted||!photoIsCurrent(job))return null;
-   if(error||session?.user?.id!==job.owner||!session.access_token)throw photoError('无法验证照片会话','MEDIA_SESSION');
-   const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(PHOTO_DIRECT_TIMEOUT)]);
-   try{
-    metrics.requests++;
-    response=await fetch(asset.storage.origin+'/storage/v1/object/authenticated/love-photos/'+asset.path,{
-     cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',signal,
-     headers:{apikey:asset.storage.key,Authorization:'Bearer '+session.access_token}
-    });
-    if(response.status===200)return await readVerifiedAsset(response,asset,version,ticket,false,metrics);
-    if(response.status<500){await response.body?.cancel();throw photoError('照片读取失败','MEDIA_HTTP_'+response.status,response.status);}
-    await response.body?.cancel();
-   }catch(error){if(controller.signal.aborted||error.status||['MEDIA_VERSION','MEDIA_FORMAT'].includes(error.code))throw error;}
-   metrics.directFallbacks++;
-  }
   if(controller.signal.aborted||!photoIsCurrent(job))return null;
   const query=new URLSearchParams({source:'legacy',id:job.id,kind:job.kind,variant,stored:'1'});
   metrics.requests++;
-  response=await fetch('/api/photo?'+query,{credentials:'same-origin',cache:'no-store',signal:controller.signal});
+  const response=await fetch('/api/photo?'+query,{credentials:'same-origin',cache:'no-store',signal:controller.signal});
   if(response.status!==200){
    const info=await response.json().catch(()=>({}));
    if(response.status===401&&photoIsCurrent(job)&&isSessionFailure(info)){clearPrivateView();showRoleChoices();$('authMessage').textContent='登录已失效，请重新登录。';}
    throw photoError('照片读取失败',info.code,response.status);
   }
-  return await readVerifiedAsset(response,asset,version,ticket,true,metrics);
+  return await readVerifiedAsset(response,asset,version,ticket,metrics);
  }finally{if(metrics===photoLoadMetrics)markPhotoMetric('storageMs',Date.now()-began);}
 }
 
-async function readVerifiedAsset(response,asset,version,ticket,proxy,metrics){
+async function readVerifiedAsset(response,asset,version,ticket,metrics){
  const type=response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
  if(type!==asset.type){await response.body?.cancel();throw photoError('照片格式异常','MEDIA_FORMAT');}
  const etag=response.headers.get('ETag');
- const expected=proxy?`W/"${asset.variant}-v1-${asset.version}"`:`"${asset.version}"`;
- if((proxy||etag!==null)&&etag!==expected){await response.body?.cancel();throw photoError('照片已更新，请重试','MEDIA_VERSION');}
+ const expected=`W/"${asset.variant}-v1-${asset.version}"`;
+ if(etag!==expected){await response.body?.cancel();throw photoError('照片已更新，请重试','MEDIA_VERSION');}
  const blob=await readBody(response,asset.variant==='thumbnail'?MAX_THUMBNAIL_SIZE:MAX_PHOTO_SIZE,asset.size,metrics);
  return {blob,etag:version,ticket,variant:asset.variant};
 }

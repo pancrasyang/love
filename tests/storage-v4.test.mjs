@@ -8,7 +8,7 @@ const id='10000000-0000-4000-8000-000000000001';
 const name=`private/${A}/${id}/20000000-0000-4000-8000-000000000001.jpg`;
 const thumb='_thumb/v1/'+name+'.webp';
 
-test('Storage RLS admits attached originals and derivatives, rejects signing, listing, nonmembers and revoked sessions',async()=>{
+test('Storage RLS keeps attached metadata and denies direct access to private file bodies after cutover',async()=>{
  const db=await database(readdirSync('supabase/migrations').sort());
  try{
   await db.exec(`alter table storage.objects add column metadata jsonb, add column archived_at timestamptz, add column is_delete_marker boolean, add column owner_id text;
@@ -33,7 +33,12 @@ test('Storage RLS admits attached originals and derivatives, rejects signing, li
    assert.equal((await asUser(db,B,'select name from storage.objects')).rows.length,0);
   }
   await db.exec("set storage.operation='object.get_authenticated'");
-  assert.equal((await asUser(db,B,'select name from storage.objects')).rows.length,2);
+  assert.equal((await asUser(db,B,'select name from storage.objects')).rows.length,1);
+  await db.exec('reset role');
+  await db.exec(readFileSync('supabase/proposals/photo-v4-server-only.sql','utf8'));
+  assert.equal((await asUser(db,B,'select name from storage.objects')).rows.length,0);
+  await db.exec("reset storage.operation");
+  assert.equal((await asUser(db,B,rpc)).rows[0].thumbnail.type,'image/webp');
   await db.exec(`reset role;delete from auth.sessions where user_id='${B}'`);
   assert.equal((await asUser(db,B,'select name from storage.objects')).rows.length,0);
   assert.equal((await asUser(db,B,rpc)).rows.length,0);
@@ -57,7 +62,7 @@ async function browserFixture(handler){
  }finally{await a.close();}
 }
 
-const meta={results:[{path:thumb,type:'image/webp',size:4,variant:'thumbnail',version:'thumb-etag'}],storage:{origin:'https://test-fixture.supabase.co',key:'public-test-key'}};
+const meta={results:[{type:'image/webp',size:4,variant:'thumbnail',version:'thumb-etag'}]};
 async function settle(a){
  for(let i=0;i<100;i++){
   if(a.run('!photoActive&&!photoBatch&&!photoBatchTimer')){await a.run('photoCache.stats()');return;}
@@ -66,12 +71,13 @@ async function settle(a){
  throw Error('Photo queue did not settle');
 }
 
-test('batch verifies one direct whole-file read, and revalidation uses a cached blob with zero body reads',async()=>{
+test('batch verifies one same-origin whole-file read and revalidation reuses its cached bytes',async()=>{
  const handler=async(url,options)=>{
   if(url==='/api/photo-meta'){assert.equal(JSON.parse(options.body).items.length,1);return Response.json(meta);}
-  assert.equal(url,'https://test-fixture.supabase.co/storage/v1/object/authenticated/love-photos/'+thumb);
-  assert.equal(options.headers.Authorization,'Bearer test');assert.equal(options.headers.Range,undefined);
-  return new Response('webp',{headers:{'Content-Type':'image/webp',ETag:'"thumb-etag"'}});
+  assert.match(url,/^\/api\/photo\?.*variant=thumbnail&stored=1$/);
+  assert.equal(options.credentials,'same-origin');
+  assert.equal(options.headers?.Range,undefined);
+  return new Response('webp',{headers:{'Content-Type':'image/webp',ETag:'W/"thumbnail-v1-thumb-etag"'}});
  };
  handler.run=async(a,requests)=>{
   a.visible([0]);await settle(a);
@@ -84,18 +90,17 @@ test('batch verifies one direct whole-file read, and revalidation uses a cached 
  await browserFixture(handler);
 });
 
-test('direct network failure uses stored-thumbnail proxy once, and a direct permissions denial never falls back',async()=>{
- for(const deny of [false,true]){
+test('a denied or failed stored-thumbnail request uses no alternative source',async()=>{
+ for(const status of [403,503]){
   const handler=async url=>{
    if(url==='/api/photo-meta')return Response.json(meta);
-   if(url.startsWith('https://')){if(deny)return new Response(null,{status:403});throw new TypeError('CORS');}
    assert.match(url,/variant=thumbnail&stored=1$/);
-   return new Response('webp',{headers:{'Content-Type':'image/webp',ETag:'W/"thumbnail-v1-thumb-etag"'}});
+   return Response.json({code:'MEDIA_SOURCE_DENIED'},{status});
   };
   handler.run=async(a,requests)=>{
    a.visible([0]);await settle(a);
-   assert.equal(requests.length,deny?2:3);
-   assert.equal(a.w.document.querySelector('#dailyList img').dataset.photoState,deny?'error':'ready');
+   assert.equal(requests.length,2);
+   assert.equal(a.w.document.querySelector('#dailyList img').dataset.photoState,'error');
   };
   await browserFixture(handler);
  }
