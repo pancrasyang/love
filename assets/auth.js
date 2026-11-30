@@ -99,7 +99,12 @@ authSubscription=clientReady()?sb.auth.onAuthStateChange((event,session)=>{
  else if(event==='TOKEN_REFRESHED'||event==='USER_UPDATED'||event==='SESSION_CHANGED')setTimeout(restoreSession,0);
 }):null;
 window.loadPrivateData=async()=>{renderTodayMood();renderMoodCalendar();await loadDailyCheckins();};
-window.addEventListener('focus',()=>{if(currentProfile)restoreSession();});
+let photoFocusRestore=null;
+window.addEventListener('focus',()=>{
+ if(!currentProfile||photoFocusRestore!==null)return;
+ const epoch=authEpoch;
+ photoFocusRestore=setTimeout(()=>{photoFocusRestore=null;if(isCurrent(epoch))restoreSession();},120);
+});
 window.addEventListener('pageshow',event=>{if(event.persisted)restoreSession();});
 // Later feature scripts install their data loaders before this runs.
 if(clientReady())setTimeout(restoreSession,0);else showClientError();

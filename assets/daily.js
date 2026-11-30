@@ -108,13 +108,13 @@ function renderDailyCheckins(rows=loadedRows()){
  const cards=rows.map(item=>{
   const mine=item.author_id===currentProfile.id;
   const hasStorage=Boolean(item.photo_path||item.photo_url);
-  const photo=hasStorage?`<img data-legacy-kind="${item.source_kind||'daily'}" data-legacy-id="${escapeHtml(item.id)}" data-photo-variant="thumbnail" alt="正在加载私人照片" loading="lazy">`:item.photo_key?'<div class="empty photo-unavailable">照片暂不可用（此照片未保存在原存储中）</div>':'';
+  const photo=hasStorage?`<img data-legacy-kind="${item.source_kind||'daily'}" data-legacy-id="${escapeHtml(item.id)}" data-photo-variant="thumbnail" ${item.photo_path?'':'data-photo-legacy-only="true"'} alt="正在加载私人照片" loading="lazy">`:item.photo_key?'<div class="empty photo-unavailable">照片暂不可用（此照片未保存在原存储中）</div>':'';
   const comments=item.source_kind==='spot'?'':commentSectionMarkup(item);
   const tag=item.source_kind==='spot'?'📍 历史地点':'📝 '+escapeHtml(nameOf(item.author_id));
   const markup=`<article class="check-card" data-record-id="${escapeHtml(item.id)}">${photo}<div class="check-body"><div class="meta-row"><span class="tag" ${item.source_kind==='spot'?'':`data-author-id="${escapeHtml(item.author_id)}"`}>${tag}</span><span>⏰ ${escapeHtml(formatDateTime(item.created_at))}</span></div><p>${escapeHtml(item.content)}</p>${hasStorage?`<button type="button" class="ghost small-button" data-view-photo="${escapeHtml(item.id)}" data-photo-kind="${item.source_kind||'daily'}">查看原图</button>`:''}${mine?`<div class="card-actions"><button class="ghost small-button" data-action="edit" data-id="${escapeHtml(item.id)}">编辑文字</button><button class="danger small-button" data-action="delete" data-id="${escapeHtml(item.id)}">删除</button></div>`:''}${comments}</div></article>`;
   const old=existing.get(String(item.id)),holder=document.createElement('template');holder.innerHTML=markup;const card=holder.content.firstElementChild;
   const before=old?.querySelector('img'),after=card.querySelector('img');
-  if(before&&after&&before.dataset.photoVariant===after.dataset.photoVariant&&before.dataset.legacyId===after.dataset.legacyId&&before.dataset.legacyKind===after.dataset.legacyKind)after.replaceWith(before);
+  if(before&&after&&before.dataset.photoVariant===after.dataset.photoVariant&&before.dataset.legacyId===after.dataset.legacyId&&before.dataset.legacyKind===after.dataset.legacyKind&&before.dataset.photoLegacyOnly===after.dataset.photoLegacyOnly)after.replaceWith(before);
   return card;
  });
  list.replaceChildren(...cards);updatePagination();
@@ -185,7 +185,12 @@ async function refreshDailyCheckins(){
   try{
    const result=await sb.from('daily_checkins').select('*').in('id',shown);
    if(!isCurrent(epoch)||request!==dailyRequest)return;
-   if(result.error){if(sessionExpired(result.error))return;displayed=dailyRecords;}else displayed=result.data||[];
+   if(result.error){if(sessionExpired(result.error))return;displayed=dailyRecords;}
+   else{
+    displayed=result.data||[];
+    const stillVisible=new Set(displayed.map(row=>row.id));
+    for(const id of shown)if(!stillVisible.has(id))void forgetCachedPhoto(id);
+   }
   }catch{displayed=dailyRecords;}
  }
  dailyRecords=[...new Map([...latest.rows,...displayed].map(row=>[row.id,row])).values()].sort(stableSort);
@@ -218,7 +223,7 @@ $('dailyForm').addEventListener('submit',async event=>{
  event.preventDefault();if(!currentProfile||dailyBusy)return;
  const text=$('dailyText').value.trim(),file=$('dailyPhoto').files[0];if(!text)return;
  dailyBusy=true;$('dailySubmitBtn').disabled=true;const epoch=authEpoch,id=editingDailyId;
- setStatus('dailyStatus',id?'正在保存修改…':'正在保存日常…');let linked=false;
+ setStatus('dailyStatus',id?'正在保存修改…':'正在保存日常…');let linked=false,thumbnailId=null;
  try{
   let result;
   if(id)result=await sb.from('daily_checkins').update({content:text}).eq('id',id).select('id');
@@ -226,9 +231,12 @@ $('dailyForm').addEventListener('submit',async event=>{
    const recordId=crypto.randomUUID(),photo=await uploadImage(file,recordId);
    if(!isCurrent(epoch))throw Error('登录已改变，请重新发布');
    result=await sb.from('daily_checkins').insert({id:recordId,content:text,photo_key:null,photo_url:'',photo_path:photo.path}).select('id');
+   if(photo.path)thumbnailId=recordId;
   }
   if(result.error||!result.data?.length)throw result.error||Error('记录未保存');
-  linked=true;if(!isCurrent(epoch))return;resetDailyForm();await loadDailyCheckins();setStatus('dailyStatus','保存成功。');throwHearts();
+  linked=true;if(!isCurrent(epoch))return;
+  if(thumbnailId)void preparePhotoThumbnail(thumbnailId,epoch);
+  resetDailyForm();await loadDailyCheckins();setStatus('dailyStatus','保存成功。');throwHearts();
  }catch(error){if(isCurrent(epoch)){setStatus('dailyStatus',linked?'日常已保存，页面刷新暂时失败。':error.message||'保存失败，请检查网络后重试。');}}
  finally{dailyBusy=false;$('dailySubmitBtn').disabled=false;}
 });
