@@ -5,6 +5,7 @@ let authEpoch=0;
 let selectedRole=null;
 let authSubscription=null;
 let restoreFlight=null;
+let photoFocusRestore=null,lastFocusRestore=0;
 const $=id=>document.getElementById(id);
 const isCurrent=epoch=>Boolean(currentProfile)&&epoch===authEpoch;
 const sessionFailureCodes=new Set(['SESSION_REQUIRED','SESSION_INVALID','AUTH_REFRESH','AUTH_USER','PROFILE_ACCESS','PROFILE_DENIED']);
@@ -18,6 +19,7 @@ function showClientError(){
 function clearPrivateView(){
  authEpoch++;
  restoreFlight=null;
+ clearTimeout(photoFocusRestore);photoFocusRestore=null;lastFocusRestore=0;
  currentProfile=null; profileList=[];
  $('privateApp').hidden=true; $('authGate').hidden=false;
  $('dailyList').replaceChildren(); $('retryLogout').hidden=true;
@@ -99,12 +101,15 @@ authSubscription=clientReady()?sb.auth.onAuthStateChange((event,session)=>{
  else if(event==='TOKEN_REFRESHED'||event==='USER_UPDATED'||event==='SESSION_CHANGED')setTimeout(restoreSession,0);
 }):null;
 window.loadPrivateData=async()=>{renderTodayMood();renderMoodCalendar();await loadDailyCheckins();};
-let photoFocusRestore=null;
-window.addEventListener('focus',()=>{
- if(!currentProfile||photoFocusRestore!==null)return;
+function queueFocusRestore(){
+ if(!currentProfile||photoFocusRestore!==null||restoreFlight||Date.now()-lastFocusRestore<1500)return;
  const epoch=authEpoch;
- photoFocusRestore=setTimeout(()=>{photoFocusRestore=null;if(isCurrent(epoch))restoreSession();},120);
-});
-window.addEventListener('pageshow',event=>{if(event.persisted)restoreSession();});
+ photoFocusRestore=setTimeout(()=>{
+  photoFocusRestore=null;
+  if(isCurrent(epoch)&&!restoreFlight){lastFocusRestore=Date.now();void restoreSession();}
+ },120);
+}
+window.addEventListener('focus',queueFocusRestore);
+window.addEventListener('pageshow',event=>{if(event.persisted)queueFocusRestore();});
 // Later feature scripts install their data loaders before this runs.
 if(clientReady())setTimeout(restoreSession,0);else showClientError();

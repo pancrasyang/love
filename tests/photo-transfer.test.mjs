@@ -4,26 +4,29 @@ import {app,A} from './browser-harness.mjs';
 
 const row={id:'whole-photo',author_id:A,photo_path:'historical/full.jpg',content:'still here',created_at:'2026-10-13'};
 
-test('an incomplete photo is never cached and retry reads one complete file',async()=>{
+test('an incomplete photo is never cached and automatic retry reads one complete file',async()=>{
  const a=await app({observer:true});
  try{
   a.login();
   a.rows.daily_checkins.push(row);
   const calls=[];
+  let completeSecond,secondRequested;
+  const secondStarted=new Promise(resolve=>{secondRequested=resolve;});
   a.w.fetch=async (url,options)=>{
    calls.push({url,options});
    const etag='W/"thumbnail-v1-file-v1"';
+   if(calls.length===2)await new Promise(resolve=>{completeSecond=resolve;secondRequested();});
    return new Response(calls.length===1?'short':'all of it',{headers:{
     'Content-Length':'9','Content-Type':'image/jpeg',ETag:etag
    }});
   };
   await a.run('restoreSession()');
   a.visible([0]);
-  await a.idle();
-  assert.equal(calls.length,1);
+  await secondStarted;
+  assert.equal(calls.length,2);
   assert.equal((await a.run('photoCache.stats()')).count,0);
   assert.equal(a.w.document.querySelector('.check-card img').getAttribute('src'),null);
-  a.w.document.querySelector('.photo-retry').click();
+  completeSecond();
   await a.idle();
   assert.equal(calls.length,2);
   assert.equal(calls[0].url,calls[1].url);
