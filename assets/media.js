@@ -1,5 +1,6 @@
 const mediaRequests=new Set();
 const thumbnailPreparing=new Map();
+const thumbnailAttempted=new Set();
 async function uploadImage(file,recordId){
  if(!file)return {key:null,path:''};
  if(!['image/jpeg','image/png','image/webp'].includes(file.type)||file.size>10*1024*1024)throw Error('请选择不超过 10MB 的 JPEG、PNG 或 WebP 照片。');
@@ -30,7 +31,7 @@ let photoOwner=null;
 let photoPaused=true;
 let photoActive=0,photoBatch=null,photoBatchTimer=null,photoWaiters=[];
 function newPhotoMetrics(){
- return {startedAt:Date.now(),requests:0,metadataRequests:0,bodyRequests:0,bodyBytes:0,cacheHits:0,cacheMisses:0,cacheWriteFailures:0,failures:0,firstPhotoMs:null,firstViewportMs:null,originalMs:[],thumbnailMs:[],metadataMs:[],storageMs:[]};
+ return {startedAt:Date.now(),requests:0,metadataRequests:0,bodyRequests:0,bodyBytes:0,cacheHits:0,cacheMisses:0,cacheWriteFailures:0,failures:0,automaticRetries:0,versionRechecks:0,thumbnailAttempts:0,thumbnailRetries:0,thumbnailFailures:{},thumbnailGenerationMs:[],firstPhotoMs:null,firstViewportMs:null,originalMs:[],thumbnailMs:[],metadataMs:[],storageMs:[]};
 }
 let photoLoadMetrics=newPhotoMetrics();
 window.getPhotoLoadMetrics=()=>{
@@ -44,25 +45,81 @@ function markPhotoMetric(key,ms){
  values.push(ms);
 }
 
+function temporaryPhotoError(error){
+ return !String(error?.code||'').endsWith('_CONFIG')&&(error?.name==='TypeError'||error?.name==='TimeoutError'||
+  ['MEDIA_TIMEOUT','MEDIA_TRUNCATED'].includes(error?.code)||[408,425,429,500,502,503,504].includes(error?.status));
+}
+
+function retryDelay(response){
+ const value=response.headers?.get('Retry-After');
+ if(!value)return 0;
+ return /^\d+$/.test(value)?Number(value)*1000:Math.max(0,Date.parse(value)-Date.now())||0;
+}
+
+function waitForThumbnailRetry(ms,signal){
+ return new Promise(resolve=>{
+  const finish=()=>{clearTimeout(timer);signal.removeEventListener('abort',finish);resolve();};
+  const timer=setTimeout(finish,ms);
+  if(signal.aborted)finish();else signal.addEventListener('abort',finish,{once:true});
+ });
+}
+
 async function preparePhotoThumbnail(id,epoch){
- if(thumbnailPreparing.has(id))return false;
+ if(!isCurrent(epoch)||thumbnailPreparing.has(id)||thumbnailAttempted.has(id))return false;
  const controller=new AbortController();mediaRequests.add(controller);
  thumbnailPreparing.set(id,controller);
+ thumbnailAttempted.add(id);
  try{
-  const response=await fetch('/api/photo-thumbnail',{method:'POST',credentials:'same-origin',cache:'no-store',signal:controller.signal,
-   headers:{'Content-Type':'application/json','X-Love-Request':'1'},body:JSON.stringify({source:'storage',id})});
-  if(response.ok&&isCurrent(epoch)){
-   const job=photoJobs.get('storage-v1:daily:'+id+':thumbnail');
-   if(job){job.controller?.abort();job.asset=undefined;job.state='idle';schedulePhotos();}
+  for(let attempt=0;attempt<=2;attempt++){
+   if(controller.signal.aborted||!isCurrent(epoch))return false;
+   const began=Date.now(),metrics=photoLoadMetrics;
+   metrics.thumbnailAttempts++;
+   if(attempt)metrics.thumbnailRetries++;
+   let error;
+   const request=new AbortController();
+   const stop=()=>request.abort(controller.signal.reason);
+   controller.signal.addEventListener('abort',stop,{once:true});
+   const timer=setTimeout(()=>request.abort(photoError('缩略图生成超时','MEDIA_TIMEOUT')),30000);
+   try{
+    const response=await fetch('/api/photo-thumbnail',{method:'POST',credentials:'same-origin',cache:'no-store',signal:request.signal,
+     headers:{'Content-Type':'application/json','X-Love-Request':'1'},body:JSON.stringify({source:'storage',id})});
+    if(response.ok){
+     await response.body?.cancel();
+     if(!isCurrent(epoch)||controller.signal.aborted)return false;
+     const job=photoJobs.get('storage-v1:daily:'+id+':thumbnail');
+     if(job){
+      // Revalidate immediately when nothing has started. Keep a displayed or
+      // downloading fallback until the next visit instead of fetching twice.
+      job.thumbnailUpgrade=true;
+      if(job.state==='idle'&&!job.pending){job.asset=undefined;job.thumbnailUpgrade=false;}
+     }
+     return true;
+    }
+    const info=await response.json().catch(()=>({}));
+    error=photoError('缩略图生成失败',info.code||'MEDIA_THUMBNAIL_HTTP',response.status);
+    error.retryAfter=retryDelay(response);
+   }catch(failure){error=request.signal.reason||failure;}
+   finally{clearTimeout(timer);controller.signal.removeEventListener('abort',stop);if(metrics===photoLoadMetrics)markPhotoMetric('thumbnailGenerationMs',Date.now()-began);}
+   if(controller.signal.aborted||!isCurrent(epoch))return false;
+   const code=/^[A-Z][A-Z_0-9]{0,60}$/.test(error?.code||'')?error.code:'NETWORK';
+   metrics.thumbnailFailures[code]=(metrics.thumbnailFailures[code]||0)+1;
+   if(attempt===2||!(temporaryPhotoError(error)||['MEDIA_THUMBNAIL_BUSY','MEDIA_VERSION'].includes(error?.code))||error.retryAfter>15000)return false;
+   await waitForThumbnailRetry(Math.max([650,1800][attempt],error.retryAfter||0),controller.signal);
   }
-  await response.body?.cancel();
-  return response.ok;
- }catch{return false;}
+  return false;
+ }
  finally{
   if(thumbnailPreparing.get(id)===controller)thumbnailPreparing.delete(id);
   mediaRequests.delete(controller);
   schedulePhotos();
  }
+}
+
+function repairMissingThumbnail(job){
+ if(job.kind!=='daily'||job.variant!=='thumbnail'||job.asset?.variant!=='original')return;
+ const record=dailyRecords.find(row=>row.id===job.id);
+ if(record?.author_id!==job.owner||!record.photo_path?.startsWith('private/'+job.owner+'/'+job.id+'/'))return;
+ void preparePhotoThumbnail(job.id,authEpoch);
 }
 
 function photoDescriptor(img){
@@ -90,7 +147,8 @@ function resetPhotoLoads(){
  photoBatch?.abort();photoBatch=null;
  clearTimeout(photoBatchTimer);photoBatchTimer=null;
  for(const job of photoJobs.values()){
-  job.controller?.abort();
+  clearTimeout(job.retryTimer);
+  job.cancelRead?.();
   removePhotoURL(job);
  }
  for(const img of photoBindings.keys()){
@@ -111,7 +169,9 @@ window.resumePhotoLoads=owner=>{
   photoOwner=owner;
   photoLoadMetrics=newPhotoMetrics();
  }else if(photoPaused){
-  for(const job of photoJobs.values())if(job.state==='ready'){job.state='idle';job.asset=undefined;}
+  for(const job of photoJobs.values())if(job.state==='ready'||job.state==='error'&&temporaryPhotoError(job.error)){
+   job.state='idle';job.asset=undefined;job.retries=0;job.versionRechecked=false;
+  }
  }
  photoPaused=false;
  schedulePhotos();
@@ -128,8 +188,7 @@ function validPhotoAsset(asset){
 }
 
 function photoVisible(job){
- return !(job.variant==='thumbnail'&&job.kind==='daily'&&thumbnailPreparing.has(job.id))&&
-  [...job.images].some(img=>img.isConnected&&img._photoVisible);
+ return [...job.images].some(img=>img.isConnected&&img._photoVisible);
 }
 
 function visibleJobs(){
@@ -144,14 +203,35 @@ function photoPriority(job){
 
 function schedulePhotos(){
  if(photoPaused){settlePhotoWaiters();return;}
- if(!photoBatch&&!photoBatchTimer&&visibleJobs().some(awaitingPhotoMetadata)){
+ const jobs=visibleJobs();
+ if(!photoBatch&&!photoBatchTimer&&jobs.some(awaitingPhotoMetadata)){
   photoBatchTimer=setTimeout(()=>{photoBatchTimer=null;void verifyVisiblePhotos();},18);
  }
- for(const job of visibleJobs())loadVisiblePhoto(job);
+ if(photoActive>=PHOTO_CONCURRENCY&&jobs.some(job=>job.variant==='original'&&job.state==='idle'&&job.asset!==undefined)){
+  jobs.find(job=>job.state==='loading'&&photoPriority(job)>1)?.cancelRead?.();
+ }
+ for(const job of jobs)loadVisiblePhoto(job);
  settlePhotoWaiters();
 }
 
 function awaitingPhotoMetadata(job){return job.needsBatch&&job.state==='idle'&&!job.pending&&job.asset===undefined;}
+
+function retryPhoto(job,error,{metadata=false,version=false}={}){
+ if(version){
+  if(job.versionRechecked)return false;
+  job.versionRechecked=true;photoLoadMetrics.versionRechecks++;
+ }else{
+  if(!temporaryPhotoError(error)||(job.retries||0)>=2||error.retryAfter>15000)return false;
+  job.retries=(job.retries||0)+1;photoLoadMetrics.automaticRetries++;
+ }
+ if(metadata)job.asset=undefined;
+ job.state='retrying';
+ job.retryTimer=setTimeout(()=>{
+  job.retryTimer=null;
+  if(photoIsCurrent(job)){job.state='idle';schedulePhotos();}
+ },version?18:Math.max(job.retries===1?450:1250,error.retryAfter||0));
+ return true;
+}
 
 function settlePhotoWaiters(){
  if(!photoActive&&!photoBatch&&!photoBatchTimer)photoWaiters.splice(0).forEach(resolve=>resolve());
@@ -162,7 +242,7 @@ async function verifyVisiblePhotos(){
  const jobs=visibleJobs().filter(awaitingPhotoMetadata).slice(0,20);
  if(!jobs.length){settlePhotoWaiters();return;}
  const controller=new AbortController(),epoch=authEpoch,began=Date.now();photoBatch=controller;
- const timer=setTimeout(()=>controller.abort(),15000);
+ const timer=setTimeout(()=>controller.abort(photoError('照片核验超时，请重试','MEDIA_TIMEOUT')),15000);
  jobs.forEach(job=>{job.state='checking';});
  photoLoadMetrics.requests++;photoLoadMetrics.metadataRequests++;
  try{
@@ -174,7 +254,7 @@ async function verifyVisiblePhotos(){
   if(!isCurrent(epoch)||photoBatch!==controller)return;
   if(!response.ok){
    if(response.status===401&&isSessionFailure(body)){clearPrivateView();showRoleChoices();$('authMessage').textContent='登录已失效，请重新登录。';return;}
-   throw photoError('照片核验暂时失败，请重试',body.code,response.status);
+   const error=photoError('照片核验暂时失败，请重试',body.code,response.status);error.retryAfter=retryDelay(response);throw error;
   }
   if(!Array.isArray(body.results)||body.results.length!==jobs.length)throw photoError('照片信息格式异常','MEDIA_METADATA');
   for(const [index,job] of jobs.entries()){
@@ -183,14 +263,19 @@ async function verifyVisiblePhotos(){
    if(asset?.legacy){job.asset=null;job.state='idle';continue;}
    if(!validPhotoAsset(asset)||job.variant==='original'&&asset.variant!=='original'){
     void photoCache.remove(job.cacheId);
+    photoLoadMetrics.failures++;
     showPhotoFailure(job,photoError('照片不存在或已无权访问','MEDIA_NOT_FOUND',404));
     continue;
    }
    job.asset=asset;job.state='idle';
+   if(asset.variant==='thumbnail')job.thumbnailUpgrade=false;
+   repairMissingThumbnail(job);
   }
  }catch(error){
   if(isCurrent(epoch)&&photoBatch===controller)for(const job of jobs){
-   if(photoIsCurrent(job)&&job.state==='checking')showPhotoFailure(job,error);
+   if(!photoIsCurrent(job)||job.state!=='checking')continue;
+   const reason=controller.signal.reason||error;
+   if(!retryPhoto(job,reason,{metadata:true})){photoLoadMetrics.failures++;showPhotoFailure(job,reason);}
   }
  }finally{
   clearTimeout(timer);
@@ -220,10 +305,21 @@ async function readBody(response,limit,expectedSize,metrics=photoLoadMetrics){
  return new Blob(chunks,{type:response.headers.get('Content-Type').split(';')[0].trim().toLowerCase()});
 }
 
+function originalCounterpart(job){
+ const base='storage-v1:'+job.kind+':'+job.id;
+ return base+(job.variant==='original'?':thumbnail':'');
+}
+
 async function readStoredAsset(job,controller,ticket,saved){
  const asset=job.asset,variant=asset.variant;
  const version='storage:v1:'+variant+':'+asset.version;
- if(saved?.version===version&&saved.blob.size===asset.size&&saved.blob.type===asset.type){
+ const matching=value=>value?.version===version&&value.blob.size===asset.size&&value.blob.type===asset.type;
+ if(!matching(saved)&&variant==='original'){
+  const ref=originalCounterpart(job),other=photoJobs.get(ref);
+  saved=other?.blob?{version:other.etag,blob:other.blob}:await photoCache.get(job.owner+'|'+ref);
+ }
+ if(controller.signal.aborted||!photoIsCurrent(job))return null;
+ if(matching(saved)){
   photoLoadMetrics.cacheHits++;
   return {blob:saved.blob,etag:version};
  }
@@ -237,18 +333,18 @@ async function readStoredAsset(job,controller,ticket,saved){
   if(response.status!==200){
    const info=await response.json().catch(()=>({}));
    if(response.status===401&&photoIsCurrent(job)&&isSessionFailure(info)){clearPrivateView();showRoleChoices();$('authMessage').textContent='登录已失效，请重新登录。';}
-   throw photoError('照片读取失败',info.code,response.status);
+   const error=photoError('照片读取失败',info.code,response.status);error.retryAfter=retryDelay(response);throw error;
   }
   return await readVerifiedAsset(response,asset,version,ticket,metrics);
  }finally{if(metrics===photoLoadMetrics)markPhotoMetric('storageMs',Date.now()-began);}
 }
 
 async function readVerifiedAsset(response,asset,version,ticket,metrics){
- const type=response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
- if(type!==asset.type){await response.body?.cancel();throw photoError('照片格式异常','MEDIA_FORMAT');}
  const etag=response.headers.get('ETag');
  const expected=`W/"${asset.variant}-v1-${asset.version}"`;
  if(etag!==expected){await response.body?.cancel();throw photoError('照片已更新，请重试','MEDIA_VERSION');}
+ const type=response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+ if(type!==asset.type){await response.body?.cancel();throw photoError('照片格式异常','MEDIA_FORMAT');}
  const blob=await readBody(response,asset.variant==='thumbnail'?MAX_THUMBNAIL_SIZE:MAX_PHOTO_SIZE,asset.size,metrics);
  return {blob,etag:version,ticket,variant:asset.variant};
 }
@@ -276,7 +372,7 @@ async function readPhoto(job,controller){
    showRoleChoices();
    $('authMessage').textContent='登录已失效，请重新登录。';
   }
-  throw photoError(info.error||'照片暂时无法加载',info.code||'MEDIA_HTTP_'+response.status,response.status);
+  const error=photoError(info.error||'照片暂时无法加载',info.code||'MEDIA_HTTP_'+response.status,response.status);error.retryAfter=retryDelay(response);throw error;
  }
  const type=(response.headers.get('Content-Type')||'').split(';')[0].trim().toLowerCase();
  if(!IMAGE_TYPES.includes(type)){
@@ -321,12 +417,13 @@ function showPhoto(job){
 function showPhotoFailure(job,error){
  job.state='error';
  job.error=error;
- removePhotoURL(job);
+ const preserve=temporaryPhotoError(error)&&Boolean(job.blobURL);
+ if(!preserve)removePhotoURL(job);
  for(const img of job.images){
   if(!img.isConnected)continue;
-  img.removeAttribute('src');
+  if(!preserve)img.removeAttribute('src');
   img.dataset.photoState='error';
-  img.alt=error.message||'照片暂时无法加载';
+  if(!preserve)img.alt=error.message||'照片暂时无法加载';
   if(img.nextElementSibling?.matches('.photo-retry'))continue;
   const button=document.createElement('button');
   button.type='button';
@@ -335,7 +432,7 @@ function showPhotoFailure(job,error){
   button.onclick=()=>{
    if(!photoIsCurrent(job)||job.state!=='error')return;
    button.remove();
-   job.state='idle';job.asset=undefined;
+   job.state='idle';job.asset=undefined;job.retries=0;job.versionRechecked=false;
    schedulePhotos();
   };
   img.after(button);
@@ -346,16 +443,28 @@ function loadVisiblePhoto(job){
  if(photoPaused||!photoIsCurrent(job)||!photoVisible(job))return;
  if(job.state==='ready'){showPhoto(job);return;}
  if(job.state!=='idle'||job.pending||photoActive>=PHOTO_CONCURRENCY||awaitingPhotoMetadata(job))return;
+ if(job.asset?.variant==='original'){
+  const other=photoJobs.get(originalCounterpart(job));
+  if(other?.pending&&other.asset?.variant==='original'&&other.asset.version===job.asset.version)return;
+ }
  const controller=new AbortController();
  job.controller=controller;
  job.state='loading';
  job.startedAt=Date.now();photoActive++;
- let timedOut=false;
- const timer=setTimeout(()=>{timedOut=true;controller.abort();},PHOTO_READ_TIMEOUT);
+ const timer=setTimeout(()=>controller.abort(photoError('照片加载超时，请重试','MEDIA_TIMEOUT')),PHOTO_READ_TIMEOUT);
+ const ownsRead=()=>job.controller===controller;
+ const release=()=>{
+  if(!ownsRead())return;
+  clearTimeout(timer);job.pending=null;job.controller=null;job.cancelRead=null;photoActive--;
+ };
+ job.cancelRead=()=>{
+  if(!ownsRead())return;
+  controller.abort();release();job.state='idle';
+ };
  job.pending=readPhoto(job,controller).then(result=>{
-  if(!photoIsCurrent(job))return;
+  if(!ownsRead()||!photoIsCurrent(job))return;
   if(!result||controller.signal.aborted){
-   if(timedOut)throw photoError('照片加载超时，请重试','MEDIA_TIMEOUT');
+   if(controller.signal.reason?.code==='MEDIA_TIMEOUT')throw controller.signal.reason;
    job.state='idle';
    return;
   }
@@ -363,6 +472,7 @@ function loadVisiblePhoto(job){
   job.blob=result.blob;
   job.etag=result.etag;
   job.state='ready';
+  job.retries=0;job.versionRechecked=false;
   showPhoto(job);
   if(result.etag&&result.ticket!==undefined){
    const {blob,etag,ticket,variant}=result;
@@ -371,24 +481,35 @@ function loadVisiblePhoto(job){
    });
   }else if(result.removeSaved){void photoCache.remove(job.cacheId);}
  }).catch(error=>{
-  if(!photoIsCurrent(job))return;
-  if(controller.signal.aborted&&!timedOut)return;
+  if(!ownsRead()||!photoIsCurrent(job))return;
+  const reason=controller.signal.reason||error;
+  if(controller.signal.aborted&&reason.code!=='MEDIA_TIMEOUT')return;
+  if(job.needsBatch&&job.asset&&['MEDIA_VERSION','MEDIA_NOT_FOUND'].includes(reason.code)&&retryPhoto(job,reason,{metadata:true,version:true}))return;
+  if(retryPhoto(job,reason))return;
   photoLoadMetrics.failures++;
-  if([403,404].includes(error.status))void photoCache.remove(job.cacheId);
-  showPhotoFailure(job,timedOut?photoError('照片加载超时，请重试','MEDIA_TIMEOUT'):error);
+  if([403,404].includes(reason.status))void photoCache.remove(job.cacheId);
+  showPhotoFailure(job,reason);
  }).finally(()=>{
-  clearTimeout(timer);
-  job.pending=null;
-  job.controller=null;
-  photoActive--;
+  if(!ownsRead())return;
+  release();
   schedulePhotos();
   if(photoIsCurrent(job))void updatePhotoCacheStatus();
  });
 }
 
 const photoObserver=typeof IntersectionObserver==='function'?new IntersectionObserver(entries=>{
+ const changed=new Set();
  for(const {target,isIntersecting} of entries){
   target._photoVisible=isIntersecting;
+  const job=photoBindings.get(target);
+  if(job)changed.add(job);
+ }
+ for(const job of changed){
+  if(photoVisible(job))continue;
+  job.cancelRead?.();
+  if(job.thumbnailUpgrade&&['ready','idle'].includes(job.state)){
+   job.state='idle';job.asset=undefined;job.thumbnailUpgrade=false;
+  }
  }
  schedulePhotos();
 },{rootMargin:'300px 0px'}):null;
@@ -411,7 +532,7 @@ async function hydratePrivatePhotos({recoverFailures=false}={}){
  }
  for(const job of photoJobs.values()){
   if(job.images.size)continue;
-  job.controller?.abort();
+  clearTimeout(job.retryTimer);job.cancelRead?.();
   removePhotoURL(job);
   photoJobs.delete(job.ref);
  }
@@ -434,7 +555,7 @@ async function hydratePrivatePhotos({recoverFailures=false}={}){
  }
  for(const job of photoJobs.values()){
   if(job.state==='error'){
-   if(recoverFailures){job.state='idle';job.asset=undefined;}
+   if(recoverFailures&&temporaryPhotoError(job.error)){job.state='idle';job.asset=undefined;job.retries=0;job.versionRechecked=false;}
    else showPhotoFailure(job,job.error);
   }
  }
@@ -446,11 +567,13 @@ async function hydratePrivatePhotos({recoverFailures=false}={}){
 async function forgetCachedPhoto(id){
  const owner=currentProfile?.id;
  if(!owner)return;
+ thumbnailPreparing.get(id)?.abort();
+ thumbnailAttempted.delete(id);
  const ref='storage-v1:daily:'+id;
  for(const key of [ref,ref+':thumbnail']){
   const job=photoJobs.get(key);
   if(!job)continue;
-  job.controller?.abort();removePhotoURL(job);photoJobs.delete(key);
+  clearTimeout(job.retryTimer);job.cancelRead?.();removePhotoURL(job);photoJobs.delete(key);
   for(const img of job.images){photoObserver?.unobserve(img);photoBindings.delete(img);img.removeAttribute('src');}
  }
  await photoCache.prune(owner,{removeRefs:[ref,ref+':thumbnail']});
@@ -485,6 +608,7 @@ window.clearPrivateData=()=>{
  mediaRequests.forEach(controller=>controller.abort());
  mediaRequests.clear();
  thumbnailPreparing.clear();
+ thumbnailAttempted.clear();
  resetPhotoLoads();
  void photoCache.clear();
  clearDailyData?.();
