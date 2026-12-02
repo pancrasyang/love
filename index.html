@@ -1109,6 +1109,8 @@
         grid-template-columns: 1fr;
       }
     }
+    body.travel-active #privateApp > :not(.account-bar, #travelPage),
+    body.travel-active #travelLink { display: none; }
   </style>
   <link rel="stylesheet" href="assets/auth.css">
 </head>
@@ -1124,7 +1126,8 @@
     <noscript>请启用 JavaScript 后登录。</noscript>
   </section>
   <main class="page" id="privateApp" hidden>
-    <nav class="account-bar" aria-label="当前账号"><span class="tag" id="currentIdentity"></span><button class="ghost small-button" onclick="logout()">切换账号</button><button class="ghost small-button" onclick="logout()">退出登录</button></nav>
+    <nav class="account-bar" aria-label="站点与账号"><a id="travelLink" class="link-button ghost small-button" href="/travel">旅行足迹</a><a id="travelHome" class="link-button ghost small-button" href="/" hidden>日常记录</a><span class="tag" id="currentIdentity"></span><button class="ghost small-button" onclick="logout()">切换账号</button><button class="ghost small-button" onclick="logout()">退出登录</button></nav>
+    <section id="travelPage" aria-label="旅行足迹" hidden></section>
     <section class="hero">
       <div class="hero-copy glass">
         <div class="badge">💗 Love Diary · 恋爱日常</div>
@@ -1557,5 +1560,26 @@
   <script src="assets/daily.js"></script>
   <script src="assets/photo-cache.js"></script>
   <script src="assets/media.js"></script>
+  <script>
+    if (location.pathname.replace(/\/+$/, '') === '/travel') {
+      document.body.classList.add('travel-active');
+      document.title = '旅行足迹 · 恋爱日常';
+      document.getElementById('travelHome').hidden = false;
+      let travelModule;
+      window.loadTravelView = async hadView => {
+        const epoch = authEpoch;
+        try {
+          travelModule ||= await import('/assets/travel/travel.js');
+          if (isCurrent(epoch)) await travelModule.show(hadView);
+        } catch {
+          if (!isCurrent(epoch)) return;
+          const section = document.getElementById('travelPage');
+          section.hidden = false;
+          section.textContent = '旅行页暂时无法加载，请刷新页面重试。';
+        }
+      };
+      window.clearTravelView = () => travelModule?.clear();
+    }
+  </script>
 </body>
 </html>
