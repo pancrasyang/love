@@ -31,11 +31,11 @@ function photoInput(req){
  const {searchParams}=new URL(req.url,'https://local.invalid');
  const id=searchParams.get('id'),kind=searchParams.get('kind')||'daily',variant=searchParams.get('variant')||'original';
  if([...searchParams.keys()].some(name=>!PHOTO_PARAMS.includes(name)||searchParams.getAll(name).length!==1)||
-    searchParams.get('source')!=='legacy'||!UUID.test(id||'')||!['daily','spot'].includes(kind)||!['thumbnail','original'].includes(variant)){
+    searchParams.get('source')!=='legacy'||!UUID.test(id||'')||!['daily','spot','travel'].includes(kind)||!['thumbnail','original'].includes(variant)){
   throw new ApiError(400,'照片参数不正确，请刷新页面','MEDIA_INPUT');
  }
  const stored=searchParams.get('stored');
- if(stored!==null&&stored!=='1')throw new ApiError(400,'照片参数不正确','MEDIA_INPUT');
+ if(stored!==null&&stored!=='1'||kind==='travel'&&stored!=='1')throw new ApiError(400,'照片参数不正确','MEDIA_INPUT');
  return {id,kind,variant,stored:stored==='1'};
 }
 

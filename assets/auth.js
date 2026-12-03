@@ -27,6 +27,7 @@ function clearPrivateView(){
  $('moodCalendarGrid').replaceChildren(); $('moodTodayNote').textContent='';
  closeMoodPopover(); closeLetter();
  window.clearPrivateData?.();
+ window.clearTravelView?.();
 }
 function chooseRole(role){
  selectedRole=role;
@@ -57,7 +58,8 @@ async function restoreSession(){
    if($('dailyStatus').querySelector('.session-retry'))$('dailyStatus').replaceChildren();
    // Pause only after the server confirms the session. A temporary validation outage keeps the existing view alive.
    window.pausePhotoLoads?.();
-   const privateData=Promise.resolve().then(()=>hadPrivateView&&window.refreshPrivateData?window.refreshPrivateData():window.loadPrivateData());
+   const privateData=Promise.resolve().then(()=>window.loadTravelView?window.loadTravelView(hadPrivateView):
+    hadPrivateView&&window.refreshPrivateData?window.refreshPrivateData():window.loadPrivateData());
    const partnerProfile=(async()=>{
     try{
      const {data,error}=await sb.from('profiles').select('id,role,display_name').neq('id',profile.id);

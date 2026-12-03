@@ -10,13 +10,15 @@ export async function photoMetaHandler(req,res){return withDiagnostics(res,async
   if(req.method!=='POST')throw new ApiError(405,'请求方式不支持','MEDIA_METHOD');
   csrf(req);
   const items=req.body.items;
-  if(!Array.isArray(items)||!items.length||items.length>20||items.some(item=>!UUID.test(item?.id||'')||!['daily','spot'].includes(item.kind)||!['original','thumbnail'].includes(item.variant)))throw new ApiError(400,'照片参数不正确','MEDIA_INPUT');
+  if(!Array.isArray(items)||!items.length||items.length>20||items.some(item=>!UUID.test(item?.id||'')||!['daily','spot','travel'].includes(item.kind)||!['original','thumbnail'].includes(item.variant)||
+   (item.thumbnailOnly!==undefined&&(item.thumbnailOnly!==true||item.kind!=='travel'||item.variant!=='thumbnail'))))throw new ApiError(400,'照片参数不正确','MEDIA_INPUT');
   const key=item=>item.kind+':'+item.id.toLowerCase();
   const rows=new Map((await photoRows([...new Map(items.map(item=>[key(item),item])).values()],session.access_token)).map(row=>[key({id:row.record_id,kind:row.kind}),row]));
   const results=items.map(item=>{
    const row=rows.get(key(item));
    if(!row)return null;
    const asset=storageRepresentation(row,item.variant);
+   if(item.thumbnailOnly&&asset?.variant!=='thumbnail')return {missingThumbnail:true};
    if(!asset)return row.photo_url&&!row.photo_path?{legacy:true}:null;
    const {type,size,variant,version}=asset;
    return {type,size,variant,version};

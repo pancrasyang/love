@@ -9,11 +9,13 @@ export const STORAGE_WRITE='/storage/v1/object/love-photos/';
 export const thumbnailPath=path=>'_thumb/v1/'+path+'.webp';
 
 // Resolve and authorize the record with the user's session before reading bytes.
-export function readAuthorizedPhoto(path,options={},stage='STORAGE_PHOTO'){
+export function storageServiceCredentials(){
  const key=process.env.LOVE_PHOTO_STORAGE_READ_KEY;
  if(!key)throw new ApiError(503,'私人照片服务尚未配置','PHOTO_STORAGE_CONFIG');
- const credentials=key.startsWith('sb_secret_')?{apikey:key}:{apikey:key,Authorization:'Bearer '+key};
- return upstream(STORAGE_READ+path,null,{...options,redirect:'error',headers:{...options.headers,...credentials}},stage);
+ return key.startsWith('sb_secret_')?{apikey:key}:{apikey:key,Authorization:'Bearer '+key};
+}
+export function readAuthorizedPhoto(path,options={},stage='STORAGE_PHOTO'){
+ return upstream(STORAGE_READ+path,null,{...options,redirect:'error',headers:{...options.headers,...storageServiceCredentials()}},stage);
 }
 
 export function storagePath(path){
@@ -37,10 +39,18 @@ function asset(metadata,path,variant){
 }
 
 export async function photoRows(items,token){
- const daily_ids=[],spot_ids=[];
- for(const {id,kind} of items)(kind==='daily'?daily_ids:spot_ids).push(id);
- const response=await upstream('/rest/v1/rpc/love_photo_metadata_v4',token,{
-  method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({daily_ids,spot_ids})
+ const daily_ids=[],spot_ids=[],photo_ids=[];
+ const byKind={daily:daily_ids,spot:spot_ids,travel:photo_ids};
+ for(const {id,kind} of items)byKind[kind].push(id);
+ const batches=[];
+ if(daily_ids.length||spot_ids.length)batches.push(authorizedRows('love_photo_metadata_v4',{daily_ids,spot_ids},token));
+ if(photo_ids.length)batches.push(authorizedRows('love_travel_photo_metadata',{photo_ids},token));
+ return (await Promise.all(batches)).flat();
+}
+
+async function authorizedRows(rpc,params,token){
+ const response=await upstream('/rest/v1/rpc/'+rpc,token,{
+  method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(params)
  },'PHOTO_METADATA');
  if(response.status===404){
   const body=await response.json().catch(()=>null);

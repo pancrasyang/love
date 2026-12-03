@@ -64,11 +64,12 @@ function waitForThumbnailRetry(ms,signal){
  });
 }
 
-async function preparePhotoThumbnail(id,epoch){
- if(!isCurrent(epoch)||thumbnailPreparing.has(id)||thumbnailAttempted.has(id))return false;
+async function preparePhotoThumbnail(id,epoch,kind='daily'){
+ const key=kind==='daily'?id:kind+':'+id;
+ if(!isCurrent(epoch)||thumbnailPreparing.has(key)||thumbnailAttempted.has(key))return false;
  const controller=new AbortController();mediaRequests.add(controller);
- thumbnailPreparing.set(id,controller);
- thumbnailAttempted.add(id);
+ thumbnailPreparing.set(key,controller);
+ thumbnailAttempted.add(key);
  try{
   for(let attempt=0;attempt<=2;attempt++){
    if(controller.signal.aborted||!isCurrent(epoch))return false;
@@ -82,16 +83,17 @@ async function preparePhotoThumbnail(id,epoch){
    const timer=setTimeout(()=>request.abort(photoError('缩略图生成超时','MEDIA_TIMEOUT')),30000);
    try{
     const response=await fetch('/api/photo-thumbnail',{method:'POST',credentials:'same-origin',cache:'no-store',signal:request.signal,
-     headers:{'Content-Type':'application/json','X-Love-Request':'1'},body:JSON.stringify({source:'storage',id})});
+     headers:{'Content-Type':'application/json','X-Love-Request':'1'},body:JSON.stringify({source:'storage',id,...(kind==='travel'?{kind}:{})})});
     if(response.ok){
      await response.body?.cancel();
      if(!isCurrent(epoch)||controller.signal.aborted)return false;
-     const job=photoJobs.get('storage-v1:daily:'+id+':thumbnail');
-     if(job){
+     for(const suffix of [':thumbnail',':thumbnail-only']){
+      const job=photoJobs.get('storage-v1:'+kind+':'+id+suffix);
+      if(!job)continue;
       // Revalidate immediately when nothing has started. Keep a displayed or
       // downloading fallback until the next visit instead of fetching twice.
       job.thumbnailUpgrade=true;
-      if(job.state==='idle'&&!job.pending){job.asset=undefined;job.thumbnailUpgrade=false;}
+      if((job.state==='idle'||job.state==='empty')&&!job.pending){job.state='idle';job.asset=undefined;job.thumbnailUpgrade=false;}
      }
      return true;
     }
@@ -109,14 +111,38 @@ async function preparePhotoThumbnail(id,epoch){
   return false;
  }
  finally{
-  if(thumbnailPreparing.get(id)===controller)thumbnailPreparing.delete(id);
+  if(thumbnailPreparing.get(key)===controller)thumbnailPreparing.delete(key);
   mediaRequests.delete(controller);
   schedulePhotos();
  }
 }
 
+const travelThumbnailQueue=new Map();
+let travelThumbnailsActive=0;
+function runTravelThumbnailQueue(){
+ while(travelThumbnailsActive<2&&travelThumbnailQueue.size){
+  const [id,epoch]=travelThumbnailQueue.entries().next().value;
+  travelThumbnailQueue.delete(id);
+  travelThumbnailsActive++;
+  void preparePhotoThumbnail(id,epoch,'travel').finally(()=>{
+   travelThumbnailsActive--;
+   runTravelThumbnailQueue();
+  });
+ }
+}
+function queueTravelThumbnail(id){
+ if(!currentProfile||thumbnailAttempted.has('travel:'+id))return;
+ travelThumbnailQueue.set(id,authEpoch);
+ runTravelThumbnailQueue();
+}
+
 function repairMissingThumbnail(job){
- if(job.kind!=='daily'||job.variant!=='thumbnail'||job.asset?.variant!=='original')return;
+ if(job.variant!=='thumbnail'||job.asset?.variant!=='original')return;
+ if(job.kind==='travel'){
+  if([...job.images].some(img=>img.dataset.photoAuthorId===job.owner))queueTravelThumbnail(job.id);
+  return;
+ }
+ if(job.kind!=='daily')return;
  const record=dailyRecords.find(row=>row.id===job.id);
  if(record?.author_id!==job.owner||!record.photo_path?.startsWith('private/'+job.owner+'/'+job.id+'/'))return;
  void preparePhotoThumbnail(job.id,authEpoch);
@@ -126,10 +152,12 @@ function photoDescriptor(img){
  const id=img.dataset.legacyId;
  const kind=img.dataset.legacyKind||'daily';
  const thumbnail=img.dataset.photoVariant==='thumbnail';
- const ref='storage-v1:'+kind+':'+id+(thumbnail?':thumbnail':'');
+ const thumbnailOnly=kind==='travel'&&thumbnail&&img.dataset.photoThumbnailOnly==='true';
+ const cacheRef='storage-v1:'+kind+':'+id+(thumbnail?':thumbnail':'');
+ const ref=thumbnailOnly?cacheRef+'-only':cacheRef;
  const query=new URLSearchParams({source:'legacy',id,kind});
  if(thumbnail)query.set('variant','thumbnail');
- return {id,kind,variant:thumbnail?'thumbnail':'original',ref,url:'/api/photo?'+query,needsBatch:PHOTO_ID.test(id)&&img.dataset.photoLegacyOnly!=='true'};
+ return {id,kind,variant:thumbnail?'thumbnail':'original',ref,cacheRef,thumbnailOnly,url:'/api/photo?'+query,needsBatch:PHOTO_ID.test(id)&&img.dataset.photoLegacyOnly!=='true'};
 }
 
 function photoIsCurrent(job){
@@ -169,7 +197,7 @@ window.resumePhotoLoads=owner=>{
   photoOwner=owner;
   photoLoadMetrics=newPhotoMetrics();
  }else if(photoPaused){
-  for(const job of photoJobs.values())if(job.state==='ready'||job.state==='error'&&temporaryPhotoError(job.error)){
+  for(const job of photoJobs.values())if(job.state==='ready'||job.state==='empty'||job.state==='error'&&temporaryPhotoError(job.error)){
    job.state='idle';job.asset=undefined;job.retries=0;job.versionRechecked=false;
   }
  }
@@ -247,9 +275,9 @@ async function verifyVisiblePhotos(){
  photoLoadMetrics.requests++;photoLoadMetrics.metadataRequests++;
  try{
   const response=await fetch('/api/photo-meta',{method:'POST',credentials:'same-origin',cache:'no-store',signal:controller.signal,
-   headers:{'Content-Type':'application/json','X-Love-Request':'1'},body:JSON.stringify({source:'storage',items:jobs.map(({id,kind,variant})=>({id,kind,variant}))})});
+   headers:{'Content-Type':'application/json','X-Love-Request':'1'},body:JSON.stringify({source:'storage',items:jobs.map(({id,kind,variant,thumbnailOnly})=>({id,kind,variant,...(thumbnailOnly?{thumbnailOnly}:{})}))})});
   if(!isCurrent(epoch)||photoBatch!==controller)return;
-  if(response.status===410){jobs.forEach(job=>{job.asset=null;job.state='idle';});return;}
+  if(response.status===410){jobs.forEach(job=>{if(job.kind==='travel')showPhotoFailure(job,photoError('旅行照片暂时无法加载','MEDIA_STORAGE_CHANGED',503));else{job.asset=null;job.state='idle';}});return;}
   const body=await response.json();
   if(!isCurrent(epoch)||photoBatch!==controller)return;
   if(!response.ok){
@@ -260,6 +288,11 @@ async function verifyVisiblePhotos(){
   for(const [index,job] of jobs.entries()){
    if(!photoIsCurrent(job)||job.state!=='checking')continue;
    const asset=body.results[index];
+   if(job.thumbnailOnly&&asset?.variant!=='thumbnail'){
+    job.state='empty';removePhotoURL(job);
+    for(const img of job.images){img.removeAttribute('src');img.dataset.photoState='empty';}
+    continue;
+   }
    if(asset?.legacy){job.asset=null;job.state='idle';continue;}
    if(!validPhotoAsset(asset)||job.variant==='original'&&asset.variant!=='original'){
     void photoCache.remove(job.cacheId);
@@ -424,6 +457,7 @@ function showPhotoFailure(job,error){
   if(!preserve)img.removeAttribute('src');
   img.dataset.photoState='error';
   if(!preserve)img.alt=error.message||'照片暂时无法加载';
+  if(job.kind==='travel'&&job.variant==='thumbnail')continue;
   if(img.nextElementSibling?.matches('.photo-retry'))continue;
   const button=document.createElement('button');
   button.type='button';
@@ -476,7 +510,7 @@ function loadVisiblePhoto(job){
   showPhoto(job);
   if(result.etag&&result.ticket!==undefined){
    const {blob,etag,ticket,variant}=result;
-   void photoCache.put({id:job.cacheId,account:job.owner,ref:job.ref,version:etag,mime:blob.type,variant},blob,ticket).then(stored=>{
+   void photoCache.put({id:job.cacheId,account:job.owner,ref:job.cacheRef,version:etag,mime:blob.type,variant},blob,ticket).then(stored=>{
     if(photoIsCurrent(job)){if(!stored)photoLoadMetrics.cacheWriteFailures++;void updatePhotoCacheStatus();}
    });
   }else if(result.removeSaved){void photoCache.remove(job.cacheId);}
@@ -541,7 +575,7 @@ async function hydratePrivatePhotos({recoverFailures=false}={}){
   const descriptor=photoDescriptor(img);
   let job=photoJobs.get(descriptor.ref);
   if(!job){
-   job={...descriptor,owner:photoOwner,cacheId:photoOwner+'|'+descriptor.ref,state:'idle',images:new Set()};
+   job={...descriptor,owner:photoOwner,cacheId:photoOwner+'|'+descriptor.cacheRef,state:'idle',images:new Set()};
    photoJobs.set(job.ref,job);
   }
   job.images.add(img);
@@ -564,13 +598,15 @@ async function hydratePrivatePhotos({recoverFailures=false}={}){
  if(!photoObserver&&(photoActive||photoBatch||photoBatchTimer))await new Promise(resolve=>photoWaiters.push(resolve));
 }
 
-async function forgetCachedPhoto(id){
+async function forgetCachedPhoto(id,kind='daily'){
  const owner=currentProfile?.id;
  if(!owner)return;
- thumbnailPreparing.get(id)?.abort();
- thumbnailAttempted.delete(id);
- const ref='storage-v1:daily:'+id;
- for(const key of [ref,ref+':thumbnail']){
+ const thumbnailKey=kind==='daily'?id:kind+':'+id;
+ thumbnailPreparing.get(thumbnailKey)?.abort();
+ thumbnailAttempted.delete(thumbnailKey);
+ if(kind==='travel')travelThumbnailQueue.delete(id);
+ const ref='storage-v1:'+kind+':'+id;
+ for(const key of [ref,ref+':thumbnail',ref+':thumbnail-only']){
   const job=photoJobs.get(key);
   if(!job)continue;
   clearTimeout(job.retryTimer);job.cancelRead?.();removePhotoURL(job);photoJobs.delete(key);
@@ -609,6 +645,7 @@ window.clearPrivateData=()=>{
  mediaRequests.clear();
  thumbnailPreparing.clear();
  thumbnailAttempted.clear();
+ travelThumbnailQueue.clear();
  resetPhotoLoads();
  void photoCache.clear();
  clearDailyData?.();
@@ -621,7 +658,7 @@ function closeOriginalPhoto(){
  originalPhotoDialog=null;
  hydratePrivatePhotos();
 }
-function openOriginalPhoto(id,kind='daily'){
+function openOriginalPhoto(id,kind='daily',navigation){
  if(!currentProfile||photoPaused)return;
  closeOriginalPhoto();
  const dialog=document.createElement('dialog');
@@ -631,12 +668,48 @@ function openOriginalPhoto(id,kind='daily'){
  close.type='button';
  close.textContent='关闭原图';
  close.onclick=closeOriginalPhoto;
- const img=document.createElement('img');
- img.dataset.legacyId=id;
- img.dataset.legacyKind=kind;
- img._photoVisible=true;
- img.alt='正在加载原图';
- dialog.append(close,img);
+ let img;
+ function show(id){
+  const next=document.createElement('img');
+  next.dataset.legacyId=id;
+  next.dataset.legacyKind=kind;
+  next._photoVisible=true;
+  next.alt='正在加载原图';
+  if(img)img.replaceWith(next);else dialog.append(next);
+  img=next;
+ }
+ dialog.append(close);
+ show(id);
+ if(navigation){
+  const controls=document.createElement('div');
+  controls.className='original-photo-controls';
+  const previous=document.createElement('button'),next=document.createElement('button');
+  previous.type=next.type='button';previous.textContent='上一张';next.textContent='下一张';
+  const message=document.createElement('span');message.setAttribute('role','status');
+  const refresh=()=>{previous.disabled=!navigation.canMove(id,-1);next.disabled=!navigation.canMove(id,1);};
+  let moving=false,touch;
+  async function move(direction){
+   if(moving||!navigation.canMove(id,direction))return;
+   moving=true;previous.disabled=next.disabled=true;message.textContent='';
+   try{
+    const neighbor=await navigation.neighbor(id,direction);
+    if(neighbor&&originalPhotoDialog===dialog){id=neighbor;show(id);void hydratePrivatePhotos();}
+   }catch{message.textContent='照片列表暂时无法加载，请重试。';}
+   finally{moving=false;refresh();}
+  }
+  previous.onclick=()=>move(-1);next.onclick=()=>move(1);
+  dialog.addEventListener('keydown',event=>{
+   const direction={ArrowLeft:-1,ArrowRight:1}[event.key];
+   if(direction){event.preventDefault();void move(direction);}
+  });
+  dialog.addEventListener('touchstart',event=>{if(event.touches.length===1)touch=[event.touches[0].clientX,event.touches[0].clientY];},{passive:true});
+  dialog.addEventListener('touchend',event=>{
+   if(!touch||!event.changedTouches.length)return;
+   const {clientX,clientY}=event.changedTouches[0],dx=clientX-touch[0],dy=clientY-touch[1];touch=null;
+   if(Math.abs(dx)>55&&Math.abs(dx)>Math.abs(dy)*1.5)void move(dx<0?1:-1);
+  },{passive:true});
+  refresh();controls.append(previous,message,next);dialog.append(controls);
+ }
  document.body.append(dialog);
  originalPhotoDialog=dialog;
  dialog.addEventListener('cancel',closeOriginalPhoto);
