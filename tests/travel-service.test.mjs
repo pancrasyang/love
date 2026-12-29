@@ -58,7 +58,11 @@ test('travel reserve/finalize retries keep one file and only manage the session 
         return json([row]);
       }
       if (!row || url.searchParams.get('author_id')!=='eq.'+row.author_id) return json([]);
-      if (options.method==='PATCH') Object.assign(row,JSON.parse(options.body));
+      if (options.method==='PATCH') {
+        const state=url.searchParams.get('state');
+        if(state && state!=='eq.'+row.state) return json([]);
+        Object.assign(row,JSON.parse(options.body));
+      }
       if (options.method==='DELETE') { row=null;deletes++; return json([{id}]); }
       return json([row]);
     }
@@ -86,14 +90,20 @@ test('travel reserve/finalize retries keep one file and only manage the session 
     assert.equal((await post('finalize-photo',{id})).payload.state,'ready');
     assert.equal((await post('reserve-photo',input)).payload.state,'ready');
     assert.equal(photoInserts,1);
+    // An old recovery dialog must not erase a photo archived in another tab.
+    assert.equal((await post('delete-photo',{id,confirm:true,expected_state:'pending'})).code,409);
+    assert.equal((await post('delete-photo',{id,confirm:true,expected_state:'deleting'})).code,409);
+    assert.equal((await post('delete-photo',{id,confirm:true})).code,400);
+    assert.equal(row.state,'ready');
+    assert(file);
     partnerView=true;
-    assert.equal((await post('delete-photo',{id,confirm:true})).code,404);
+    assert.equal((await post('delete-photo',{id,confirm:true,expected_state:'ready'})).code,404);
     partnerView=false;failDeletion=true;
-    assert.equal((await post('delete-photo',{id,confirm:true})).code,503);
+    assert.equal((await post('delete-photo',{id,confirm:true,expected_state:'ready'})).code,503);
     assert.equal(row.state,'deleting');
     assert(file);
     failDeletion=false;
-    assert.equal((await post('delete-photo',{id,confirm:true})).code,200);
+    assert.equal((await post('delete-photo',{id,confirm:true,expected_state:'deleting'})).code,200);
     assert.equal(deletes,1);
     assert(!file);
     process.env.VERCEL_ENV='preview';

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync, readdirSync} from 'node:fs';
-import {A, B, C, asUser, database} from './db-harness.mjs';
+import {readFileSync} from 'node:fs';
+import {setup} from './travel-db.mjs';
+import {A, B, C, asUser} from './db-harness.mjs';
 import {countryName, searchCities} from '../assets/travel/city-data.js';
 
 const city = '10000000-0000-4000-8000-000000000001';
@@ -12,20 +13,6 @@ const photo = '30000000-0000-4000-8000-000000000001';
 const path = `travel/${A}/${photo}.jpg`;
 const thumbnail = '_thumb/v1/' + path + '.webp';
 const metadata = `select * from love_travel_photo_metadata(array['${photo}']::uuid[])`;
-
-async function setup() {
-  const db = await database(readdirSync('supabase/migrations').sort());
-  await db.exec(`alter table storage.objects add column metadata jsonb, add column archived_at timestamptz,
-    add column is_delete_marker boolean, add column owner_id text;
-    create table storage.buckets(id text primary key,public boolean);
-    insert into storage.buckets values('love-photos',false);
-    create function storage.operation() returns text language sql stable as $$ select current_setting('storage.operation',true) $$;
-    create function storage.allow_any_operation(text[]) returns boolean language sql stable as $$ select storage.operation() = any($1) $$;`);
-  for (const file of ['restore-storage.sql','photo-v4.sql','photo-v4-server-only.sql','photo-v41.sql','travel-v5.sql']) {
-    await db.exec(readFileSync('supabase/proposals/' + file,'utf8'));
-  }
-  return db;
-}
 
 function objectSql(path, owner, type, size = 4) {
   return `insert into storage.objects(bucket_id,name,owner_id,metadata) values('love-photos','${path}','${owner}',

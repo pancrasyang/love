@@ -424,18 +424,27 @@ function createPage(root, owner) {
     byId('travelGroupsDialog').showModal();
   }
   async function removeRecord(action, id, prompt, feedback) {
+    let token;
+    if (action !== 'delete-photo') {
+      const kind = action === 'delete-city' ? 'city' : 'album';
+      const plan = await request('delete-plan', {params: {kind, id}});
+      token = plan.token;
+      const label = kind === 'city' ? plan.title + '及所有日期分组' : dateText(plan.title) + '分组';
+      prompt = `删除${label}？将永久删除 ${plan.total - plan.pending} 张已归档照片和 ${plan.pending} 条待处理记录的原图及缩略图。`;
+    }
     if (!window.confirm(prompt)) return false;
     status(feedback, '正在删除…');
     let result;
     do {
-      result = await post(action, {id, confirm: true});
+      result = await post(action, {id, confirm: true, token, expected_state: token ? undefined : 'ready'});
+      token = result.token;
       for (const photo of result.removed || []) await forgetCachedPhoto(photo, 'travel');
     } while (!result.done);
     return true;
   }
   async function removeCity() {
-    const city = cities.find(row => row.id === editCity.id);
-    const deleted = await removeRecord('delete-city', city.id, `删除 ${city.name}？这会删除其日期分组及 ${city.photo_count} 张已归档照片，也会清理待处理文件。`, formMessage(cityForm));
+    const city = editCity;
+    const deleted = await removeRecord('delete-city', city.id, null, formMessage(cityForm));
     if (!deleted) return;
     byId('travelCityDialog').close();
     selection?.abort(); current = null; currentInfo = null;
@@ -445,8 +454,8 @@ function createPage(root, owner) {
     await overview();
   }
   async function removeAlbum(trigger) {
-    const {id, total, date} = trigger.dataset;
-    if (!await removeRecord('delete-album', id, `删除 ${date} 分组？这会删除该分组的 ${total} 张照片及待处理文件。`, byId('travelGroupStatus'))) return;
+    const {id} = trigger.dataset;
+    if (!await removeRecord('delete-album', id, null, byId('travelGroupStatus'))) return;
     byId('travelGroupsDialog').close();
     await refreshSelected();
   }
@@ -480,7 +489,7 @@ function createPage(root, owner) {
       detail.append(element('strong', null, `${place} · ${sizeText(row.bytes)}`), element('p', 'travel-note', row.state === 'pending' ? '待归档' : '待清理'));
       const actions = element('div', 'travel-actions');
       if (row.state === 'pending') actions.append(button('继续归档', 'recover-photo', {id: row.id}));
-      actions.append(button('清理文件', 'discard-photo', {id: row.id}));
+      actions.append(button(row.state === 'pending' ? '放弃上传' : '继续清理', 'discard-photo', {id: row.id, state: row.state}));
       record.append(detail, actions); box.append(record);
     }
     if (rows.length === 100) box.append(button('加载更多记录', 'more-recovery', {offset: String(offset + rows.length)}));
@@ -518,7 +527,7 @@ function createPage(root, owner) {
     },
     async 'discard-photo'(trigger) {
       if (!window.confirm('清理这条未完成记录和已写入的文件？')) return;
-      await post('delete-photo', {id: trigger.dataset.id, confirm: true});
+      await post('delete-photo', {id: trigger.dataset.id, confirm: true, expected_state: trigger.dataset.state});
       await forgetCachedPhoto(trigger.dataset.id, 'travel');
       await Promise.all([renderRecovery(), refreshSelected()]);
     }
