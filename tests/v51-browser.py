@@ -1,5 +1,5 @@
 """Use the compiled site and a synthetic same-origin API. No requests leave Playwright."""
-import asyncio, time, uuid, shutil, collections
+import os, asyncio, time, uuid, shutil, collections
 from pathlib import Path
 from urllib.parse import urlsplit,parse_qs
 from playwright.async_api import async_playwright
@@ -30,7 +30,7 @@ async def sample(browser,pathname,delayed=False,mobile=True,broken=False,guest=F
         query=parse_qs(url.query)
         if p.startswith('/api/'):
             if p=='/api/session':
-                data=None if guest else {'access_token':'test','user':{'id':user},'profile':profile,'expires_at':time.time()+3600}
+                data={'user':None} if guest else {'access_token':'test','user':{'id':user},'profile':profile,'expires_at':time.time()+3600}
             elif p=='/api/data':
                 resource=query['resource'][0]
                 calls[resource]+=1
@@ -51,7 +51,7 @@ async def sample(browser,pathname,delayed=False,mobile=True,broken=False,guest=F
             elif p=='/api/photo-meta':
                 return await route.fulfill(json={'results':[None]})
             else: return await route.abort()
-            return await route.fulfill(json=data) if data is not None else await route.fulfill(body='null',content_type='application/json')
+            return await route.fulfill(json=data)
         if p in ['/','/travel']: p='/index.html'
         if p=='/assets/media.js' and broken: return await route.abort()
         if p=='/assets/media.js' and delayed: await asyncio.sleep(0.85)
@@ -61,7 +61,21 @@ async def sample(browser,pathname,delayed=False,mobile=True,broken=False,guest=F
         return await route.fulfill(path=file)
     await page.route('**/*',mock)
     await page.goto(SITE+pathname)
+    if pathname=='/letter.html':
+        assert await page.locator('#content').text_content()==''
+        await page.fill('#pwd','synthetic')
+        await page.click('#openBtn')
+        await page.click('#env')
+        assert await page.locator('#content').text_content()=='仅用于隔离测试'
+        await page.evaluate("window.dispatchEvent(new StorageEvent('storage',{key:'love-session-event',newValue:'logout:test'}))")
+        assert await page.locator('#content').text_content()==''
+        assert await page.locator('#login').is_visible() and not errors, errors
+        await page.close()
+        print('letter closes and clears content on sign-out')
+        return
     if broken or guest:
+        if guest:
+            await page.get_by_text('选择你的名字，回到我们的小日常。').wait_for()
         await page.locator('#retryClient' if broken else '#roleChoices').wait_for()
         assert await page.locator('#privateApp').is_hidden()
         assert not calls and not errors,(calls,errors)
@@ -107,8 +121,9 @@ async def sample(browser,pathname,delayed=False,mobile=True,broken=False,guest=F
     await page.close()
 async def run():
     async with async_playwright() as p:
-        browser=await p.chromium.launch(executable_path=shutil.which('chromium'),headless=True)
+        browser=await p.chromium.launch(executable_path=None if os.getenv('GITHUB_ACTIONS') else shutil.which('chromium'),headless=True)
         try:
+            await sample(browser,'/letter.html')
             await sample(browser,'/travel',broken=True)
             await sample(browser,'/travel',guest=True)
             await sample(browser,'/')
