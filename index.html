@@ -1556,13 +1556,23 @@
           if (!isCurrent(epoch)) return;
           const section = document.getElementById('travelPage');
           section.hidden = false;
-          section.textContent = '旅行页暂时无法加载，请刷新页面重试。';
+          section.textContent = '旅行页暂时无法加载。';
+          const retry = document.createElement('button');
+          retry.textContent = '重新加载';
+          retry.onclick = () => location.reload();
+          section.append(retry);
         }
       };
       window.clearTravelView = () => travelModule?.clear();
     }
     // All modules and the route must be registered before the first session response.
-    if (clientReady()) setTimeout(restoreSession, 0);
+    if (typeof clientReady !== 'function' || typeof loadMoods !== 'function' ||
+        typeof loadDailyCheckins !== 'function' || typeof createLovePhotoCache !== 'function' ||
+        typeof hydratePrivatePhotos !== 'function' || typeof photoCache !== 'object') {
+      document.getElementById('roleChoices').hidden = true;
+      document.getElementById('authMessage').textContent = '页面组件加载不完整，请重新加载。';
+      document.getElementById('retryClient').hidden = false;
+    } else if (clientReady()) setTimeout(restoreSession, 0);
     else showClientError();
   </script>
 </body>

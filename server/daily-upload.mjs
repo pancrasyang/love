@@ -4,7 +4,7 @@ import {storageServiceCredentials,UUID,IMAGE_TYPES,storagePath} from './storage-
 async function records(path,method='GET',data){
  const response=await upstream('/rest/v1/'+path,null,{
   method,redirect:'error',headers:{...storageServiceCredentials(),'Content-Type':'application/json',
-   Prefer:'return=representation,resolution=ignore-duplicates'},
+   Prefer:path==='daily_uploads?on_conflict=id'?'return=representation,resolution=ignore-duplicates':'return=representation'},
   ...(data?{body:JSON.stringify(data)}:{})
  },'DAILY_UPLOAD');
  if(!response.ok)throw new ApiError(503,'待发布记录暂时无法读取，请稍后重试。','DAILY_UPLOAD_STORE');
@@ -12,7 +12,8 @@ async function records(path,method='GET',data){
 }
 
 export async function dailyUpload(body,session){
- const {action,id,type,size,content}=body;
+ const {action,type,size,content}=body;
+ const id=typeof body.id==='string'?body.id.toLowerCase():null;
  const actor=session.user.id;
  const mine='author_id=eq.'+actor;
  if(action==='list'){
@@ -40,6 +41,14 @@ export async function dailyUpload(body,session){
  if(saved)return {ready:true,id};
  const [created]=await records('daily_uploads?on_conflict=id','POST',{id,author_id:actor,content,mime:type,bytes:size});
  const [row]=created?[created]:await records('daily_uploads?'+scope);
+ // A second tab can finish publishing between the first lookup and the reservation.
+ if(created||!row){
+  const [published]=await records('daily_checkins?'+scope+'&select=id');
+  if(published){
+   if(created)await records('daily_uploads?'+scope,'DELETE');
+   return {ready:true,id};
+  }
+ }
  if(!row||row.bytes!==size||row.mime!==type||row.content!==content)throw new ApiError(409,'提交内容已变化，请检查待发布记录。','DAILY_UPLOAD_CHANGED');
  return {path:row.path,resume:!created,upload_key:process.env.SUPABASE_PUBLISHABLE_KEY,
   upload_url:process.env.SUPABASE_URL+'/storage/v1/object/love-photos/'+storagePath(row.path)};

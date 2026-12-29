@@ -8,6 +8,7 @@ async function fixture(t) {
   const db=await setup();
   t.after(()=>db.close());
   await db.exec(readFileSync('supabase/proposals/v51.sql','utf8'));
+  await db.exec(readFileSync('supabase/proposals/v51-storage.sql','utf8'));
   return db;
 }
 
@@ -87,10 +88,22 @@ test('daily upload retries use one immutable path, verify metadata and release t
  assert.equal(await finish(A),null);
  await db.exec(`insert into storage.objects(bucket_id,name,metadata)
  select 'love-photos',path,'{"size":4,"mimetype":"image/jpeg"}' from daily_uploads`);
+ const usage=async()=> (await db.query('select * from public.love_storage_usage_v51()')).rows[0];
+ assert.equal(Number((await usage()).pending_bytes),4);
  assert.equal(await finish(B),null);
  assert.equal(await finish(A),id);
  assert.equal(await finish(A),id);
  assert.equal((await db.query('select id from daily_uploads')).rows.length,0);
+ assert.equal(Number((await usage()).daily_original),4);
+ await db.exec(`insert into storage.objects(bucket_id,name,metadata)
+   values('love-photos','private/backup.jpg','{"size":8}'),('love-photos','_thumb/v1/private/backup.jpg.webp','{"size":2}'),
+   ('love-photos','legacy.jpg','{"size":3}')`);
+ const totals=await usage();
+ assert.equal(Number(totals.pending_bytes),0);
+ assert.equal(Number(totals.backup_bytes),10);
+ assert.equal(Number(totals.other_bytes),3);
+ assert.equal(Number(totals.bucket_bytes),17);
+ await assert.rejects(asUser(db,A,'select * from love_storage_usage_v51()'),{code:'42501'});
  assert.equal((await asUser(db,B,`select id from daily_checkins where author_id='${A}'`)).rows.length,1);
  await assert.rejects(asUser(db,B,`select love_finish_daily_upload('${id}','${A}')`),{code:'42501'});
 });

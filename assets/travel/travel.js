@@ -494,7 +494,7 @@ function createPage(root, owner) {
   function renderUsage(usage) {
     const box = byId('travelStorageUsage');
     const rows = element('dl', 'travel-storage-rows');
-    for (const [key, name] of Object.entries({daily_original: '日常原图', daily_thumbnail: '日常缩略图', travel_original: '旅行原图', travel_thumbnail: '旅行缩略图', other_bytes: '历史及其他文件', bucket_bytes: '照片桶合计'})) {
+    for (const [key, name] of Object.entries({daily_original: '日常原图', daily_thumbnail: '日常缩略图', travel_original: '旅行原图', travel_thumbnail: '旅行缩略图', pending_bytes: '日常待发布原图', backup_bytes: '日常保留备份及未关联文件', other_bytes: '历史及其他文件', bucket_bytes: '照片桶合计'})) {
       rows.append(element('dt', null, name), element('dd', null, sizeText(usage[key])));
     }
     box.replaceChildren(rows, element('p', 'travel-note', Number(usage.bucket_bytes) >= 800000000 ?
@@ -551,7 +551,14 @@ function createPage(root, owner) {
     },
     async 'discard-photo'(trigger) {
       if (!window.confirm('清理这条未完成记录和已写入的文件？')) return;
-      await post('delete-photo', {id: trigger.dataset.id, confirm: true, expected_state: trigger.dataset.state});
+      try {
+        await post('delete-photo', {id: trigger.dataset.id, confirm: true, expected_state: trigger.dataset.state});
+      } catch (error) {
+        if (['TRAVEL_CONFLICT','TRAVEL_NOT_FOUND'].includes(error.code)) {
+          await Promise.allSettled([renderRecovery(), refreshSelected()]);
+        }
+        throw error;
+      }
       await forgetCachedPhoto(trigger.dataset.id, 'travel');
       await Promise.all([renderRecovery(), refreshSelected()]);
     }
@@ -597,7 +604,15 @@ function createPage(root, owner) {
       resumePhotoLoads(owner);
       root.hidden = false;
       openMap();
-      void overview().catch(error => {
+      const selected = current;
+      const before = cities.find(city => city.id === selected);
+      void overview().then(() => {
+        if (!current || selected !== current || signal.aborted || document.querySelector('dialog[open]')) return;
+        const after = cities.find(city => city.id === current);
+        if (after && before && JSON.stringify(before) !== JSON.stringify(after)) {
+          return openCity(current, {scroll: false, resetSort: false});
+        }
+      }).catch(error => {
         report(error);
         if (!signal.aborted) {
           const retry = button('重新加载', 'retry-overview');

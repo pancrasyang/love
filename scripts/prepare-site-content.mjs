@@ -10,7 +10,7 @@ if(!source||!cover||!destination||!relative(resolve('.'),resolve(destination)).s
 const original=readFileSync(source,'utf8');
 const baseline=JSON.parse(readFileSync('tests/baseline.json','utf8'));
 if(createHash('sha256').update(original).digest('hex')!==baseline.letter_sha256)throw Error('Original letter differs from the preserved baseline');
-const letter_body=/^const text=`([\s\S]*?)`;/m.exec(original)?.[1];
+const letter_body=/^const text=`([\s\S]*?)`;/m.exec(original)?.[1]?.replaceAll('\\n','\n');
 const password=process.env.NEW_LETTER_PASSWORD||/^const password="([^"]+)";/m.exec(original)?.[1];
 const thumbnail=await storageThumbnail(readFileSync(cover),{allowLarger:true});
 if(!password||!letter_body||!thumbnail)throw Error('Invalid private site material');

@@ -289,7 +289,7 @@ const reads = {
     return {photos, cursor: rows.length > 36 ? {after: last.id, created: last.created_at, date: last.travel_date || ''} : null};
   },
   async storage() {
-    const [usage] = await rpc('love_travel_storage_usage', {});
+    const [usage] = await rpc('love_storage_usage_v51', {});
     return usage;
   },
   async recovery(params, {user, access_token: token}) {
