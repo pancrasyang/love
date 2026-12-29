@@ -60,5 +60,29 @@ $$;
 revoke all on function public.love_travel_delete_scope(text,uuid,uuid,text) from public,anon,authenticated;
 grant execute on function public.love_travel_delete_scope(text,uuid,uuid,text) to service_role;
 
+-- Null dates always sort last. Keep the full database timestamp (including microseconds).
+create function public.love_travel_page(city uuid, newest boolean, after_date date,
+ after_created timestamptz, after_id uuid)
+returns table(id uuid, album_id uuid, author_id uuid, description text, travel_date date, created_at timestamptz)
+language sql stable security invoker set search_path='' as $$
+ select p.id,p.album_id,p.author_id,p.description,a.travel_date,p.created_at
+ from public.travel_photos p join public.travel_albums a on a.id=p.album_id
+ where a.city_id=city and p.state='ready' and (
+  after_id is null
+  or (after_date is not null and (a.travel_date is null or
+    case when newest then a.travel_date<after_date else a.travel_date>after_date end))
+  or (a.travel_date is not distinct from after_date and
+    case when newest then (p.created_at,p.id)<(after_created,after_id)
+     else (p.created_at,p.id)>(after_created,after_id) end)
+ )
+ order by case when newest then a.travel_date end desc nulls last,
+  case when not newest then a.travel_date end asc nulls last,
+  case when newest then p.created_at end desc, case when not newest then p.created_at end asc,
+  case when newest then p.id end desc, case when not newest then p.id end asc
+ limit 37
+$$;
+revoke all on function public.love_travel_page(uuid,boolean,date,timestamptz,uuid) from public,anon;
+grant execute on function public.love_travel_page(uuid,boolean,date,timestamptz,uuid) to authenticated;
+
 notify pgrst,'reload schema';
 commit;

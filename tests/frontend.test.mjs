@@ -205,3 +205,23 @@ test('an expired-photo response arriving after an account switch cannot sign out
   assert(!a.w.document.getElementById('privateApp').hidden);assert.equal(a.run('currentProfile.id'),B);assert.equal(a.w.document.querySelector('[data-legacy-id]').src,'blob:test');
  }finally{await a.close()}
 });
+
+test('one comment head query preserves a focused draft, caret and expanded comments on refresh',async()=>{
+ const a=await app();
+ try{
+  a.login();addDailyPages(a,20);
+  const {id}=a.rows.daily_checkins[0];
+  for(let i=0;i<25;i++)a.rows.daily_comments.push({id:'c'+i,daily_id:id,author_id:A,created_at:new Date(1788000000000+i*1000).toISOString(),content:'test'});
+  await a.run('restoreSession()');
+  await eventually(()=>a.w.document.querySelectorAll('.comment').length===20);
+  assert.equal(a.queries.filter(q=>q.embedComments).length,1);
+  await a.run(`loadCommentsForRecord('${id}',{more:true})`);
+  const form=a.w.document.querySelector('[data-comment-form] textarea');
+  form.value='我的草稿';form.focus();form.setSelectionRange(2,2);
+  a.rows.daily_checkins[0].content='edited';
+  await a.run('refreshPrivateData()');
+  await eventually(()=>a.queries.filter(q=>q.embedComments).length===2);
+  assert.equal(a.w.document.activeElement,form);assert.equal(form.value,'我的草稿');assert.equal(form.selectionStart,2);
+  assert.equal(a.w.document.querySelectorAll('.comment').length,25);
+ }finally{await a.close()}
+});

@@ -92,10 +92,51 @@ function loadCommentsForRecord(id,{more=false}={}){
 }
 function loadCommentsForRecords(rows,{refresh=false}={}){
  for(const id of [...commentStates.keys()])if(!dailyRecords.some(row=>row.id===id))commentStates.delete(id);
- for(const {id} of rows){
+ const ids=rows.map(row=>row.id).filter(id=>{
   const state=commentState(id);
-  if(refresh||(!state.rows.length&&!state.loading&&!state.error))loadCommentsForRecord(id);
- }
+  return !state.loading&&(refresh||(!state.rows.length&&!state.error));
+ });
+ if(ids.length)void loadCommentHeads(ids);
+}
+// PostgREST applies the embedded limit per parent. Further pages use the
+// individual cursor, so a busy thread cannot push others off the first page.
+async function loadCommentHeads(ids){
+ const epoch=authEpoch;
+ const jobs=ids.map(id=>{
+  const state=commentState(id);
+  state.loading=true;
+  return {id,state,request:++state.request};
+ });
+ const active=job=>isCurrent(epoch)&&commentStates.get(job.id)===job.state&&job.request===job.state.request;
+ const flight=Promise.resolve().then(async()=>{
+  try{
+   const related={referencedTable:'daily_comments',ascending:false};
+   const {data,error}=await sb.from('daily_checkins').select('id,daily_comments(id,daily_id,author_id,content,created_at)')
+    .in('id',ids).order('created_at',related).order('id',related).limit(COMMENT_PAGE_SIZE+1,related);
+   if(!isCurrent(epoch))return;
+   if(error){if(!sessionExpired(error))throw error;return;}
+   const heads=new Map((data||[]).map(row=>[row.id,row.daily_comments||[]]));
+   for(const job of jobs){
+    if(!active(job))continue;
+    const state=job.state, rows=heads.get(job.id)||[], page=rows.slice(0,COMMENT_PAGE_SIZE);
+    if(state.rows.length>COMMENT_PAGE_SIZE&&rows.length>COMMENT_PAGE_SIZE){
+     state.rows=[...new Map([...state.rows,...page].map(row=>[row.id,row])).values()].sort(stableSort);
+    }else{
+     state.rows=page;state.cursor=cursorOf(page);state.hasMore=rows.length>COMMENT_PAGE_SIZE;
+    }
+    state.error=null;
+   }
+   syncCommentFlatList();
+  }catch(error){
+   for(const job of jobs)if(active(job))job.state.error=error;
+  }finally{
+   for(const job of jobs)if(active(job)){
+    job.state.loading=false;job.state.flight=null;updateComments(job.id);
+   }
+  }
+ });
+ for(const job of jobs)job.state.flight=flight;
+ return flight;
 }
 function updatePagination(){
  const button=$('loadMoreDaily');if(!button)return;
@@ -106,18 +147,33 @@ function renderDailyCheckins(rows=loadedRows()){
  if(!rows.length){list.innerHTML='<div class="empty">还没有日常打卡。<br>写下今天第一句想记录的话吧。</div>';updatePagination();return;}
  const existing=new Map([...list.querySelectorAll('.check-card')].map(card=>[card.dataset.recordId,card]));
  const cards=rows.map(item=>{
+  const old=existing.get(String(item.id));
+  const signature=JSON.stringify(item);
+  if(old?._rowSignature===signature)return old;
   const mine=item.author_id===currentProfile.id;
   const hasStorage=Boolean(item.photo_path||item.photo_url);
   const photo=hasStorage?`<img data-legacy-kind="${item.source_kind||'daily'}" data-legacy-id="${escapeHtml(item.id)}" data-photo-variant="thumbnail" ${item.photo_path?'':'data-photo-legacy-only="true"'} alt="正在加载私人照片" loading="lazy">`:item.photo_key?'<div class="empty photo-unavailable">照片暂不可用（此照片未保存在原存储中）</div>':'';
   const comments=item.source_kind==='spot'?'':commentSectionMarkup(item);
   const tag=item.source_kind==='spot'?'📍 历史地点':'📝 '+escapeHtml(nameOf(item.author_id));
   const markup=`<article class="check-card" data-record-id="${escapeHtml(item.id)}">${photo}<div class="check-body"><div class="meta-row"><span class="tag" ${item.source_kind==='spot'?'':`data-author-id="${escapeHtml(item.author_id)}"`}>${tag}</span><span>⏰ ${escapeHtml(formatDateTime(item.created_at))}</span></div><p>${escapeHtml(item.content)}</p>${hasStorage?`<button type="button" class="ghost small-button" data-view-photo="${escapeHtml(item.id)}" data-photo-kind="${item.source_kind||'daily'}">查看原图</button>`:''}${mine?`<div class="card-actions"><button class="ghost small-button" data-action="edit" data-id="${escapeHtml(item.id)}">编辑文字</button><button class="danger small-button" data-action="delete" data-id="${escapeHtml(item.id)}">删除</button></div>`:''}${comments}</div></article>`;
-  const old=existing.get(String(item.id)),holder=document.createElement('template');holder.innerHTML=markup;const card=holder.content.firstElementChild;
+  const holder=document.createElement('template');holder.innerHTML=markup;const card=holder.content.firstElementChild;
+  card._rowSignature=signature;
+  if(old&&old.querySelector('[data-comment-form]')&&card.querySelector('[data-comment-form]')){
+   old.querySelector('.check-body > p').textContent=item.content;
+   old._rowSignature=signature;
+   const before=old.querySelector('img'),after=card.querySelector('img');
+   if(Boolean(before)===Boolean(after)&&before?.dataset.photoLegacyOnly===after?.dataset.photoLegacyOnly)return old;
+   card.querySelector('[data-comment-form]').replaceWith(old.querySelector('[data-comment-form]'));
+  }
   const before=old?.querySelector('img'),after=card.querySelector('img');
   if(before&&after&&before.dataset.photoVariant===after.dataset.photoVariant&&before.dataset.legacyId===after.dataset.legacyId&&before.dataset.legacyKind===after.dataset.legacyKind&&before.dataset.photoLegacyOnly===after.dataset.photoLegacyOnly)after.replaceWith(before);
   return card;
  });
- list.replaceChildren(...cards);updatePagination();
+ const keep=new Set(cards);
+ for(const child of [...list.children])if(!keep.has(child))child.remove();
+ // Do not detach active textareas on a refresh or prepend.
+ cards.forEach((card,i)=>{if(list.children[i]!==card)list.insertBefore(card,list.children[i]||null);});
+ updatePagination();
 }
 window.refreshPrivateNames=()=>{
  document.querySelectorAll('[data-author-id]').forEach(node=>{node.textContent=(node.classList.contains('tag')?'📝 ':'')+nameOf(node.dataset.authorId);});
@@ -246,7 +302,7 @@ async function deleteDailyCheckin(id){
  try{
   const {data,error}=await sb.from('daily_checkins').delete().eq('id',id).select('id');if(error||!data?.length)throw error||Error();removed=true;
   if(isCurrent(epoch)){await forgetCachedPhoto(item.id);await loadDailyCheckins();}
- }catch{if(isCurrent(epoch)){cleanedFor=null;alert(removed?'记录已删除，页面刷新暂未完成，请刷新查看。':'删除失败，请刷新重试。');}}
+ }catch{if(isCurrent(epoch)){alert(removed?'记录已删除，页面刷新暂未完成，请刷新查看。':'删除失败，请刷新重试。');}}
  finally{dailyBusy=false;}
 }
 $('dailyList').addEventListener('click',event=>{

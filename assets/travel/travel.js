@@ -44,7 +44,7 @@ function createPage(root, owner) {
   const uploadForm = byId('travelUploadForm');
   const photoForm = byId('travelPhotoForm');
   let cities = [], citySignature, current = null, currentInfo, selection, albumGroups = new Map();
-  let visiblePhotos = [], albumOffset = 0, hasMore = false, loadingPhotos = null, overviewRequest = 0;
+  let visiblePhotos = [], photoIds = new Set(), albumCursor = null, hasMore = false, loadingPhotos = null, overviewRequest = 0;
   let map, mapRequest, focusOnLoad, editCity, editPhoto, catalogId, searchToken = 0, searchTimer;
   const formatPlace = (code, region) => [countryName(code), region].filter(Boolean).join(' · ');
   const hydrate = () => { if (!signal.aborted) void hydratePrivatePhotos(); };
@@ -117,6 +117,13 @@ function createPage(root, owner) {
     if (citySignature === signature) return;
     citySignature = signature;
     cities = all;
+    if (current && !cities.some(city => city.id === current)) {
+      selection?.abort(); closeOriginalPhoto();
+      current = null; currentInfo = null; focusOnLoad = null;
+      map?.select(null);
+      resetPhotos();
+      byId('travelAlbum').hidden = true;
+    }
     updateStats();
     updateCards();
     setOptions(field(uploadForm, 'city_id'));
@@ -164,14 +171,15 @@ function createPage(root, owner) {
     }
   }
   function resetPhotos() {
-    visiblePhotos = []; albumGroups = new Map(); albumOffset = 0; hasMore = false; loadingPhotos = null;
+    visiblePhotos = []; photoIds.clear(); albumGroups = new Map(); albumCursor = null; hasMore = false; loadingPhotos = null;
     byId('travelPhotoGroups').replaceChildren();
     byId('travelMore').hidden = true;
     byId('travelMore').disabled = false;
     hydrate();
   }
   function addPhoto(row) {
-    if (visiblePhotos.some(item => item.id === row.id)) return;
+    if (photoIds.has(row.id)) return;
+    photoIds.add(row.id);
     visiblePhotos.push(row);
     const groupName = row.travel_date || '';
     let grid = albumGroups.get(groupName);
@@ -203,11 +211,11 @@ function createPage(root, owner) {
     const selectionSignal = selection.signal;
     const more = byId('travelMore');
     more.disabled = true;
-    const params = {city: current, order: byId('travelSort').value, offset: albumOffset};
-    const flight = request('photos', {params, scope: selectionSignal}).then(({photos, more: remaining}) => {
+    const params = {city: current, order: byId('travelSort').value, ...albumCursor};
+    const flight = request('photos', {params, scope: selectionSignal}).then(({photos, cursor}) => {
       for (const row of photos) addPhoto(row);
-      albumOffset += photos.length;
-      hasMore = remaining;
+      albumCursor = cursor;
+      hasMore = Boolean(cursor);
       more.hidden = !hasMore;
       status(albumStatus, visiblePhotos.length ? '' : '这座城市还没有旅行照片。');
       hydrate();

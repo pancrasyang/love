@@ -24,11 +24,12 @@ export async function app({missingSdk=false,brokenSdk=false,cacheFactory=new IDB
    onAuthStateChange(fn){listener=fn;return {data:{subscription:{unsubscribe(){}}}}}
   },
   from(table){
-   reads++;let action='select',value,range=null,orFilter=null;
+   reads++;let action='select',value,range=null,orFilter=null,embedComments=false,embedLimit=0;
    const filters=[],inFilters=[],notFilters=[],orders=[];
    const q={
-    select(){return q},
-    order(key,{ascending=true}={}){orders.push({key,ascending});return q},
+    select(fields){embedComments=Boolean(fields?.includes('daily_comments('));return q},
+    limit(n,options){if(options?.referencedTable==='daily_comments')embedLimit=n;return q},
+    order(key,{ascending=true,referencedTable}={}){if(referencedTable)return q;orders.push({key,ascending});return q},
     range(from,to){range=[from,to];return q},
     or(expression){orFilter=expression;return q},
     eq(key,expected){filters.push([key,expected]);return q},
@@ -41,7 +42,9 @@ export async function app({missingSdk=false,brokenSdk=false,cacheFactory=new IDB
     then(resolve,reject){
      return (async()=>{
       await waitForSource(table);
-      queries.push({table,action,range,or:orFilter,filters:[...filters],inFilters:inFilters.map(([key,set])=>[key,[...set]]),notFilters:[...notFilters],orders:[...orders]});
+      if(embedComments)await waitForSource('daily_comments');
+      queries.push({table,embedComments,action,range,or:orFilter,filters:[...filters],inFilters:inFilters.map(([key,set])=>[key,[...set]]),notFilters:[...notFilters],orders:[...orders]});
+      if(embedComments&&sourceErrors.daily_comments)return {data:null,error:sourceErrors.daily_comments};
       if(sourceErrors[table])return {data:null,error:sourceErrors[table]};
       const matches=row=>{
        if(!filters.every(([key,expected])=>row[key]===expected))return false;
@@ -68,6 +71,8 @@ export async function app({missingSdk=false,brokenSdk=false,cacheFactory=new IDB
       let data=matched.map(row=>({...row}));
       if(orders.length)data.sort((left,right)=>{for(const {key,ascending} of orders){if(left[key]===right[key])continue;const comparison=left[key]<right[key]?-1:1;return ascending?comparison:-comparison;}return 0;});
       if(range)data=data.slice(range[0],range[1]+1);
+      if(embedComments)data=data.map(row=>({id:row.id,daily_comments:rows.daily_comments.filter(c=>c.daily_id===row.id)
+       .sort((a,b)=>b.created_at.localeCompare(a.created_at)||b.id.localeCompare(a.id)).slice(0,embedLimit)}));
       return {data,error:null};
      })().then(resolve,reject);
     }

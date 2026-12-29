@@ -278,10 +278,17 @@ const reads = {
     return {city, albums};
   },
   async photos(params, {access_token: token}) {
-    const rows = await rpc('love_travel_photos', {
-      city: identifier(params.get('city')), newest: params.get('order') !== 'oldest', page_offset: pageNumber(params.get('offset'))
+    const after = params.get('after');
+    const created = params.get('created');
+    if (after && (!created || created.length > 40 || !Number.isFinite(Date.parse(created)))) throw inputError();
+    const rows = await rpc('love_travel_page', {
+      city: identifier(params.get('city')), newest: params.get('order') !== 'oldest',
+      after_date: after ? date(params.get('date')) : null, after_created: after ? created : null,
+      after_id: after ? identifier(after) : null
     }, token);
-    return {photos: rows.slice(0, 36), more: rows.length > 36};
+    const photos = rows.slice(0, 36);
+    const last = photos.at(-1);
+    return {photos, cursor: rows.length > 36 ? {after: last.id, created: last.created_at, date: last.travel_date || ''} : null};
   },
   async storage() {
     const [usage] = await rpc('love_travel_storage_usage', {});

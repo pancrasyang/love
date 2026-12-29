@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- version: V2.0 | 双账号、云端心情、私人照片 -->
+<!-- version: V5.1 | 双账号、云端心情、私人照片 -->
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
@@ -1580,6 +1580,9 @@
       };
       window.clearTravelView = () => travelModule?.clear();
     }
+    // All modules and the route must be registered before the first session response.
+    if (clientReady()) setTimeout(restoreSession, 0);
+    else showClientError();
   </script>
 </body>
 </html>

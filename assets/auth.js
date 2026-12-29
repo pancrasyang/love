@@ -113,5 +113,3 @@ function queueFocusRestore(){
 }
 window.addEventListener('focus',queueFocusRestore);
 window.addEventListener('pageshow',event=>{if(event.persisted)queueFocusRestore();});
-// Later feature scripts install their data loaders before this runs.
-if(clientReady())setTimeout(restoreSession,0);else showClientError();

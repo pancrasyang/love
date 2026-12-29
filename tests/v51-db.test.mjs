@@ -44,3 +44,32 @@ test('deletion checks the confirmed city/album membership on every batch, even f
   }
   await assert.rejects(asUser(db,A,"select love_travel_delete_scope('city',gen_random_uuid(),auth.uid(),null)"),{code:'42501'});
 });
+
+test('travel cursors span null dates, ties and a removed first-page row in both directions',async t=>{
+ const db=await fixture(t);
+ const city=crypto.randomUUID();
+ await db.exec(`insert into travel_cities(id,author_id,name,country_code,longitude,latitude) values('${city}','${A}','上海','CN',1,2);
+   insert into travel_albums(city_id,author_id,travel_date)
+    select '${city}','${A}',d from (values ('2026-01-01'::date),('2026-01-02'),(null)) as dates(d);
+   insert into travel_photos(album_id,author_id,bytes,sha256,content_type,state,version,created_at)
+    select id,'${A}',4,lpad(i::text,64,'0'),'image/jpeg','ready','v1','2026-01-01 12:00:00.123456+00'
+    from travel_albums cross join generate_series(1,40) i;`);
+ for (const newest of [true,false]) {
+   const seen=new Set();
+   const total=Number((await db.query('select count(*) from travel_photos')).rows[0].count);
+   let cursor, nulls=false;
+   for(;;){
+     const page=(await db.query('select id,travel_date::text,created_at::text from love_travel_page($1,$2,$3,$4,$5)',[city,newest,cursor?.travel_date??null,cursor?.created_at??null,cursor?.id??null])).rows;
+     if (!cursor)await db.query('delete from travel_photos where id=$1',[page[0].id]);
+     for(const row of page.slice(0,36)){
+       assert(!seen.has(row.id));seen.add(row.id);
+       if(row.travel_date===null)nulls=true;
+       else assert(!nulls);
+     }
+     if(page.length<=36)break;
+     cursor=page[35];
+   }
+   assert.equal(seen.size,total);
+ }
+ assert.equal((await asUser(db,'00000000-0000-4000-8000-000000000003',`select * from love_travel_page('${city}',true,null,null,null)`)).rows.length,0);
+});
