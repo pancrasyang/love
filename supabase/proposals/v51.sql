@@ -84,5 +84,61 @@ $$;
 revoke all on function public.love_travel_page(uuid,boolean,date,timestamptz,uuid) from public,anon;
 grant execute on function public.love_travel_page(uuid,boolean,date,timestamptz,uuid) to authenticated;
 
+-- One small site decoration, not a second album. Only the server reads this row.
+create table public.love_site_private (
+ singleton boolean primary key default true check(singleton),
+ letter_body text not null check(length(letter_body) between 1 and 20000),
+ password_salt text not null check(password_salt ~ '^[a-f0-9]{32}$'),
+ password_hash text not null check(password_hash ~ '^[a-f0-9]{128}$'),
+ cover_webp text not null check(length(cover_webp) between 16 and 699052)
+);
+alter table public.love_site_private enable row level security;
+revoke all on public.love_site_private from public,anon,authenticated;
+grant select,insert,update on public.love_site_private to service_role;
+
+-- A separate digest records what the thumbnail worker actually read.
+alter table public.travel_photos add column verified_sha256 text
+ check(verified_sha256 is null or verified_sha256 ~ '^[a-f0-9]{64}$');
+
+-- Reserve the original before upload. Only the author with a live session
+-- may publish. The content and path come from the frozen reservation.
+create table public.daily_uploads (
+ id uuid primary key,
+ author_id uuid not null references public.profiles(id),
+ content text not null check(length(btrim(content)) between 1 and 10000),
+ mime text not null check(mime in ('image/jpeg','image/png','image/webp')),
+ bytes integer not null check(bytes between 1 and 10485760),
+ path text generated always as ('private/'||author_id::text||'/'||id::text||'/'||id::text||
+   case mime when 'image/jpeg' then '.jpg' when 'image/png' then '.png' else '.webp' end) stored,
+ created_at timestamptz not null default now()
+);
+create index daily_uploads_author_idx on public.daily_uploads(author_id,created_at);
+alter table public.daily_uploads enable row level security;
+revoke all on public.daily_uploads from public,anon,authenticated;
+grant select,insert,update,delete on public.daily_uploads to service_role;
+-- The server verifies the private object before calling this function.
+-- Commit publication and retire the reservation in the same transaction.
+create function public.love_finish_daily_upload(target uuid, actor uuid)
+returns uuid language plpgsql security invoker set search_path='' as $$
+declare item public.daily_uploads;
+begin
+ select * into item from public.daily_uploads where id=target and author_id=actor for update;
+ if not found then
+  return (select id from public.daily_checkins where id=target and author_id=actor);
+ end if;
+ if not exists (select 1 from storage.objects o where o.bucket_id='love-photos' and o.name=item.path
+   and o.archived_at is null and o.is_delete_marker is not true
+   and o.metadata->>'size'=item.bytes::text and o.metadata->>'mimetype'=item.mime) then
+   return null;
+ end if;
+ insert into public.daily_checkins(id,author_id,content,photo_url,photo_path,created_at)
+ values(item.id,item.author_id,item.content,'',item.path,now());
+ delete from public.daily_uploads where id=target and author_id=actor;
+ return item.id;
+end;
+$$;
+revoke all on function public.love_finish_daily_upload(uuid,uuid) from public,anon,authenticated;
+grant execute on function public.love_finish_daily_upload(uuid,uuid) to service_role;
+
 notify pgrst,'reload schema';
 commit;

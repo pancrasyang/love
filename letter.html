@@ -15,10 +15,30 @@
 <section class="card letter hide" id="letter"><h1>一封写给你的情书</h1><div class="envelope" id="env"><div class="flap"></div><div>💌 点击打开信封</div></div><article class="paper" id="paper"><h2>哈喽，宝贝：</h2><div id="content"></div></article></section>
 </div>
 <script>
-const password="0714";
-const text=`第一次尝试给你写电子版的信，是不是看了会有不一样的体验呢，哈哈。\n\n最近在忙着装修，工作上事情也比较多，生活的节奏好像也发生了变化，不由得想起那句“若无闲事挂心头，便是人间好时节”。\n\n上个月过生日，收到你的礼物真是太惊喜了，尤其是看着你一个一个从后座把礼物拿出来，眼泪差点都要冒出来，真的很喜欢这个相册，记录着我们的来时路，希望以后这个相册还能一直充实下去。\n\n当然还有那件鸟，很喜欢这个颜色，真的太用心了，爱你！\n\n真希望我们住在一起的那一天早点到来！也希望你能早日收到我给你的惊喜！`;
+let text='',generation=0;
 const login=document.getElementById('login'),letter=document.getElementById('letter'),env=document.getElementById('env'),paper=document.getElementById('paper'),content=document.getElementById('content');
-document.getElementById('openBtn').onclick=()=>{if(document.getElementById('pwd').value===password){login.classList.add('hide');letter.classList.remove('hide')}else document.getElementById('err').innerText='密码不正确'};
+const openButton=document.getElementById('openBtn'),pwd=document.getElementById('pwd'),err=document.getElementById('err');
+function lockLetter(){
+ generation++;text='';pwd.value='';content.replaceChildren();err.textContent='';
+ env.classList.remove('open');paper.classList.remove('show');
+ login.classList.remove('hide');letter.classList.add('hide');
+}
+window.addEventListener('pagehide',lockLetter);
+window.addEventListener('storage',event=>{if(event.key==='love-session-event')lockLetter()});
+openButton.onclick=async()=>{
+ const current=++generation;
+ openButton.disabled=true;err.textContent='正在打开…';
+ try{
+  const response=await fetch('/api/site?asset=letter',{method:'POST',credentials:'same-origin',cache:'no-store',
+   headers:{'Content-Type':'application/json','X-Love-Request':'1'},body:JSON.stringify({password:pwd.value})});
+  const result=await response.json();
+  if(current!==generation)return;
+  if(!response.ok){err.textContent=response.status===401?'请先回到首页登录，再打开情书。':result.error;return;}
+  text=result.text;login.classList.add('hide');letter.classList.remove('hide');
+ }catch{if(current===generation)err.textContent='暂时无法打开，请稍后重试。'}
+ finally{pwd.value='';openButton.disabled=false;}
+};
+pwd.onkeydown=event=>{if(event.key==='Enter')openButton.click()};
 env.onclick=()=>{env.classList.add('open');paper.classList.add('show');content.innerHTML='';[...text].forEach((c,i)=>{let s=document.createElement('span');s.className='char';s.style.animationDelay=i*.08+'s';s.textContent=c;content.appendChild(s)})};
 </script>
 </body>

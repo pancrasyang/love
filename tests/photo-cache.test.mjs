@@ -7,3 +7,22 @@ test('pagination does not prune valid photos that are absent from the current pa
 test('clear in another tab prevents a previously started download from repopulating persistent cache',async()=>{const factory=new IDBFactory(),a=cache(factory),b=cache(factory);const oldTicket=await a.ticket();await b.clear();assert.equal(await a.put(meta('stale'),new Blob(['old']),oldTicket),false);assert.equal((await a.stats()).count,0);assert(await a.put(meta('fresh'),new Blob(['new']),await a.ticket()));await b.clear();assert.equal(await a.get('fresh'),null)});
 test('IndexedDB unavailable degrades gracefully without blocking photo reads',async()=>{const a=cache(null);assert.equal(await a.ticket(),null);assert.equal(await a.get('x'),null);assert.equal(await a.put(meta('x'),new Blob(['x']),null),false);assert.equal((await a.stats()).available,false)});
 test('blocked IndexedDB getter does not crash the photo module',async()=>{const w={};Object.defineProperty(w,'indexedDB',{get(){throw Error('Storage blocked')}});const context=vm.createContext({window:w,Date,Promise,Error,Object});vm.runInContext(readFileSync('assets/photo-cache.js','utf8'),context);const a=context.createLovePhotoCache();assert.equal((await a.stats()).available,false)});
+test('v1 upgrade preserves blob bytes and invalidation generation across tabs',async()=>{
+ const factory=new IDBFactory();
+ await new Promise((resolve,reject)=>{
+  const req=factory.open('love-private-photos-v1',1);
+  req.onupgradeneeded=()=>{
+   const v1=req.result;
+   v1.createObjectStore('control',{keyPath:'id'}).put({id:'generation',value:7});
+   v1.createObjectStore('photos',{keyPath:'id'}).put({id:'old',blob:new Blob(['123'])});
+   v1.createObjectStore('meta',{keyPath:'id'}).put({...meta('old'),size:3,lastAccess:1,expiresAt:200});
+  };
+  req.onsuccess=()=>{req.result.close();resolve()};req.onerror=()=>reject(req.error);
+ });
+ const v2=cache(factory,{now:()=>5,limit:5});
+ assert.equal(await v2.ticket(),7);assert.equal((await v2.stats()).bytes,3);
+ assert.equal(await (await v2.get('old')).blob.text(),'123');
+ assert(await v2.put(meta('new'),new Blob(['1234']),7));
+ assert.equal(await v2.get('old'),null);assert.equal((await v2.stats()).bytes,4);
+ await v2.remove('new');assert.equal((await v2.stats()).bytes,0);
+});

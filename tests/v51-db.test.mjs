@@ -73,3 +73,24 @@ test('travel cursors span null dates, ties and a removed first-page row in both 
  }
  assert.equal((await asUser(db,'00000000-0000-4000-8000-000000000003',`select * from love_travel_page('${city}',true,null,null,null)`)).rows.length,0);
 });
+
+test('daily upload retries use one immutable path, verify metadata and release the reservation atomically',async t=>{
+ const db=await fixture(t);
+ const id=crypto.randomUUID();
+ for(const table of ['daily_uploads','love_site_private']){
+   await assert.rejects(asUser(db,A,'select * from '+table),{code:'42501'});
+   await assert.rejects(asUser(db,null,'select * from '+table),{code:'42501'});
+ }
+ await db.exec(`reset role;set role service_role;insert into daily_uploads(id,author_id,content,mime,bytes)
+   values('${id}','${A}','sample','image/jpeg',4)`);
+ const finish=actor=>db.query('select love_finish_daily_upload($1,$2) as id',[id,actor]).then(r=>r.rows[0].id);
+ assert.equal(await finish(A),null);
+ await db.exec(`insert into storage.objects(bucket_id,name,metadata)
+ select 'love-photos',path,'{"size":4,"mimetype":"image/jpeg"}' from daily_uploads`);
+ assert.equal(await finish(B),null);
+ assert.equal(await finish(A),id);
+ assert.equal(await finish(A),id);
+ assert.equal((await db.query('select id from daily_uploads')).rows.length,0);
+ assert.equal((await asUser(db,B,`select id from daily_checkins where author_id='${A}'`)).rows.length,1);
+ await assert.rejects(asUser(db,B,`select love_finish_daily_upload('${id}','${A}')`),{code:'42501'});
+});

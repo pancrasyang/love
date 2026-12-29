@@ -19,6 +19,9 @@ export function clearSession(res){res.setHeader('Set-Cookie',`${COOKIE}=; Path=/
 function readSession(req){const entry=String(req.headers.cookie||'').split(';').map(x=>x.trim()).find(x=>x.startsWith(COOKIE+'='));if(!entry)return null;try{const bytes=Buffer.from(entry.slice(COOKIE.length+1),'base64url');if(bytes.length<29||bytes.length>4096)throw Error();const decipher=createDecipheriv('aes-256-gcm',secret(),bytes.subarray(0,12));decipher.setAAD(Buffer.from(COOKIE));decipher.setAuthTag(bytes.subarray(12,28));const data=JSON.parse(Buffer.concat([decipher.update(bytes.subarray(28)),decipher.final()]).toString());if(typeof data.access_token!=='string'||typeof data.refresh_token!=='string'||!Number.isFinite(data.expires_at))throw Error();return data;}catch(error){if(error instanceof ApiError)throw error;throw new ApiError(401,'登录已失效，请重新登录','SESSION_INVALID');}}
 export async function upstream(path,token,options={},stage='DATA'){
  const base=process.env.SUPABASE_URL,key=process.env.SUPABASE_PUBLISHABLE_KEY;if(!base||!key)throw new ApiError(503,'服务尚未配置',stage+'_CONFIG');
+ if(process.env.VERCEL_ENV==='preview'&&new URL(base).hostname!=='ndyinydnpzpriwelaggp.supabase.co'){
+  throw new ApiError(503,'此预览尚未连接隔离环境','PREVIEW_READ_ONLY');
+ }
  return measure(stage.toLowerCase(),async()=>{try{return await fetch(base+path,{...options,headers:{apikey:key,...(token?{Authorization:'Bearer '+token}:{}),...options.headers},signal:options.signal??AbortSignal.timeout(15000)});}catch{throw new ApiError(503,stage==='AUTH'?'身份验证服务连接失败，请稍后重试':'云端记录服务连接失败，请稍后重试',stage+'_NETWORK');}});
 }
 function authFailure(response,code,message,{refresh=false,profile=false}={}){

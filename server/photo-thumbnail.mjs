@@ -1,9 +1,9 @@
-import {randomUUID} from 'node:crypto';
+import {randomUUID,createHash} from 'node:crypto';
 import {privateResponse,authenticate,csrf,upstream,ApiError,failure} from './session.mjs';
 import {measure,withDiagnostics} from './diagnostics.mjs';
 import {requirePreviewWriteTarget} from './storage-target.mjs';
 import {storageThumbnail} from './storage-thumbnail.mjs';
-import {UUID,photoRows,storagePath,storageRepresentation,thumbnailPath,readAuthorizedPhoto,STORAGE_WRITE} from './storage-photos.mjs';
+import {UUID,photoRows,storagePath,storageRepresentation,thumbnailPath,readAuthorizedPhoto,storageServiceCredentials,STORAGE_WRITE} from './storage-photos.mjs';
 
 async function lease(token,id,claim,acquire,kind){
  const rpc=kind==='travel'?'love_travel_thumbnail_lease':'love_photo_thumbnail_lease';
@@ -47,6 +47,20 @@ export async function photoThumbnailHandler(req,res){return withDiagnostics(res,
   }
   const original=await measure('photo_body',()=>source.arrayBuffer());
   if(original.byteLength!==asset.size)throw new ApiError(503,'原图传输不完整','MEDIA_TRUNCATED');
+  if(kind==='travel'){
+   // Hash the bytes already in memory. Never replace an original or trigger a second download.
+   const digest=createHash('sha256').update(Buffer.from(original)).digest('hex');
+   const filters=new URLSearchParams({id:'eq.'+id,author_id:'eq.'+user.id,version:'eq.'+asset.version,
+    state:'eq.ready',select:'sha256'});
+   const check=await upstream('/rest/v1/travel_photos?'+filters,null,{
+    method:'PATCH',redirect:'error',headers:{...storageServiceCredentials(),'Content-Type':'application/json',Prefer:'return=representation'},
+    body:JSON.stringify({verified_sha256:digest})
+   },'TRAVEL_DIGEST');
+   if(!check.ok)throw new ApiError(503,'完整性信息暂未保存','MEDIA_VERIFY');
+   const [stored]=await check.json();
+   if(!stored)throw new ApiError(409,'照片状态已变化','MEDIA_VERSION');
+   if(stored.sha256!==digest)throw new ApiError(422,'原图校验不一致，已保留文件，请核对原件','MEDIA_HASH_MISMATCH');
+  }
   const thumbnail=await measure('photo_thumbnail',()=>storageThumbnail(Buffer.from(original),{allowLarger:true}));
   if(!thumbnail)throw new ApiError(415,'原图无法生成缩略图，记录和原图已保留','MEDIA_THUMBNAIL_ENCODE');
   const [current]=await photoRows(items,token);

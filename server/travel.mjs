@@ -1,5 +1,5 @@
 import {privateResponse, csrf, authenticate, upstream, ApiError, failure} from './session.mjs';
-import {withDiagnostics} from './diagnostics.mjs';
+import {withDiagnostics,requestDiagnostics} from './diagnostics.mjs';
 import {requirePreviewWriteTarget} from './storage-target.mjs';
 import {UUID, IMAGE_TYPES, storagePath, thumbnailPath, storageServiceCredentials, readAuthorizedPhoto} from './storage-photos.mjs';
 import catalog from '../assets/travel/cities.json' with {type: 'json'};
@@ -320,6 +320,7 @@ async function travelHandler(req, res) {
     if (params.getAll('action').length !== 1) throw inputError();
     const routes = req.method === 'GET' ? reads : req.method === 'POST' ? writes : {};
     if (!Object.hasOwn(routes, action)) throw new ApiError(405, '此旅行操作不支持。', 'TRAVEL_METHOD');
+    requestDiagnostics().action = action;
     if (req.method === 'POST') {
       csrf(req);
       requirePreviewWriteTarget();

@@ -216,7 +216,7 @@
       border-radius: 26px;
       background:
         linear-gradient(rgba(255,255,255,0.15), rgba(255,255,255,0.15)),
-        url("https://pic1.imgdb.cn/item/6a14739972662027ad962b21.jpg") center/cover;
+        var(--private-cover, linear-gradient(145deg, #ffd4db, #ffe5b4)) center/cover;
       position: relative;
       overflow: hidden;
     }
@@ -1277,6 +1277,9 @@
             <img id="dailyPreview" class="preview" alt="日常照片预览" />
 
             <div id="dailyStatus" class="status"></div>
+            <details id="dailyPending"><summary>待发布的照片记录</summary>
+              <div id="pendingList" aria-live="polite"></div>
+            </details>
 
             <div class="form-actions">
               <button id="dailySubmitBtn" type="submit" class="primary">在线发布日常打卡</button>
@@ -1335,18 +1338,6 @@
       Made with love · 愿我们在每个普通日子里，都能认真喜欢彼此。<br />
     </p>
   </main>
-
-  <div class="modal" id="letterModal" onclick="closeLetter(event)">
-    <div class="modal-card glass">
-      <h2>给我的女朋友 💌</h2>
-      <p>
-        谢谢你出现在我的生活里。<br />
-        和你在一起以后，我开始期待每一次见面、每一条消息、每一个可以一起浪费时间的下午。
-        我不一定会说很多漂亮话，但我会认真记得你的喜好，认真陪你开心，也认真爱你。
-      </p>
-      <button class="primary" onclick="closeLetter()">我收到啦</button>
-    </div>
-  </div>
 
   <script src="assets/vendor/supabase-2.117.3.min.js"></script>
   <script src="assets/session-client.js"></script>
@@ -1531,16 +1522,6 @@
     function throwHearts() {
       for (let i = 0; i < 24; i++) {
         setTimeout(() => createHeart(true), i * 55);
-      }
-    }
-
-    function openLetter() {
-      document.getElementById("letterModal").classList.add("show");
-    }
-
-    function closeLetter(event) {
-      if (!event || event.target.id === "letterModal" || event.target.tagName === "BUTTON") {
-        document.getElementById("letterModal").classList.remove("show");
       }
     }
 

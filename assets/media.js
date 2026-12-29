@@ -1,18 +1,40 @@
 const mediaRequests=new Set();
 const thumbnailPreparing=new Map();
 const thumbnailAttempted=new Set();
-async function uploadImage(file,recordId){
+async function dailyUploadRequest(body,signal){
+ const response=await fetch('/api/storage-upload',{method:'POST',credentials:'same-origin',cache:'no-store',
+  headers:{'Content-Type':'application/json','X-Love-Request':'1'},body:JSON.stringify(body),signal});
+ const result=await response.json();
+ if(!response.ok)throw Object.assign(Error(result.error||'照片上传失败'),{code:result.code});
+ return result;
+}
+
+async function uploadImage(file,recordId,content){
  if(!file)return {key:null,path:''};
- if(!['image/jpeg','image/png','image/webp'].includes(file.type)||file.size>10*1024*1024)throw Error('请选择不超过 10MB 的 JPEG、PNG 或 WebP 照片。');
+ if(!['image/jpeg','image/png','image/webp'].includes(file.type)||!file.size||file.size>10*1024*1024)throw Error('请选择不超过 10MB 的 JPEG、PNG 或 WebP 照片。');
  const epoch=authEpoch,controller=new AbortController();mediaRequests.add(controller);
+ const {signal}=controller;
+ const finish=()=>dailyUploadRequest({action:'finish',id:recordId},signal);
  try{
-  const response=await fetch('/api/storage-upload',{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-Love-Request':'1'},body:JSON.stringify({id:recordId,type:file.type,size:file.size}),signal:controller.signal});
-  const body=await response.json();if(!isCurrent(epoch))throw Error('登录状态已改变');
-  if(!response.ok)throw Error(body.error||'照片上传失败');const {data:{session},error}=await sb.auth.getSession();
+  const submission=content!==undefined;
+  const body=await dailyUploadRequest({id:recordId,type:file.type,size:file.size,...(submission?{action:'prepare',content}:{})},signal);
+  if(!isCurrent(epoch))throw Error('登录状态已改变');
+  if(body.ready)return body;
+  if(body.resume){
+   try{return await finish();}catch(error){if(error.code!=='DAILY_UPLOAD_MISSING')throw error;}
+  }
+  const {data:{session},error}=await sb.auth.getSession();
   if(error||!session||!isCurrent(epoch))throw Error('请重新登录');
-  const upload=await fetch(body.upload_url,{method:'POST',cache:'no-store',headers:{'Content-Type':file.type,apikey:body.upload_key,Authorization:'Bearer '+session.access_token,'x-upsert':'false'},body:file,signal:controller.signal});
-  await upload.body?.cancel();if(!isCurrent(epoch))throw Error('登录状态已改变');
-  if(!upload.ok)throw Error('照片上传失败，请稍后重试');return {key:null,path:body.path};
+  let upload;
+  try{
+   upload=await fetch(body.upload_url,{method:'POST',cache:'no-store',headers:{'Content-Type':file.type,apikey:body.upload_key,
+    Authorization:'Bearer '+session.access_token,'x-upsert':'false'},body:file,signal});
+   await upload.body?.cancel();
+  }catch(error){if(!submission||signal.aborted)throw error;}
+  if(!isCurrent(epoch))throw Error('登录状态已改变');
+  if(submission)return await finish();
+  if(!upload.ok)throw Error('照片上传失败，请稍后重试');
+  return {key:null,path:body.path};
  }finally{mediaRequests.delete(controller);}
 }
 

@@ -271,7 +271,51 @@ function editDailyCheckin(id){
  $('dailySubmitBtn').textContent='保存文字修改';$('dailyText').focus();$('dailyForm').scrollIntoView({behavior:'smooth',block:'center'});
  setStatus('dailyStatus','正在编辑自己的记录，照片保持不变。');
 }
+let pendingDaily=null, pendingRequest=0;
+async function showPending(offset=0){
+ const box=$('pendingList'),epoch=authEpoch,request=++pendingRequest;
+ if(!currentProfile||!$('dailyPending').open)return;
+ try{
+  if(!offset)box.textContent='正在读取…';
+  const rows=await dailyUploadRequest({action:'list',offset});
+  if(!isCurrent(epoch)||request!==pendingRequest)return;
+  if(!offset)box.textContent=rows.length?'':'没有待发布记录。';
+  for(const row of rows){
+   const line=document.createElement('div'),label=document.createElement('p');
+   label.textContent=formatDateTime(row.created_at)+' · '+row.content.slice(0,40);
+   line.append(label);
+   for(const [action,title] of [['finish','继续发布'],['discard','放弃记录']]){
+    const button=document.createElement('button');
+    button.type='button';button.textContent=title;button.className='ghost small-button';
+    button.onclick=async()=>{
+     if(!isCurrent(epoch)||dailyBusy)return;
+     if(action==='discard'&&!confirm('放弃这条待发布记录？已上传的原文件仍作为备份保留。'))return;
+     dailyBusy=true;button.disabled=true;
+     try{
+      await dailyUploadRequest({action,id:row.id,confirm:true});
+      if(!isCurrent(epoch))return;
+      if(pendingDaily?.id===row.id){
+       if(action==='finish'&&pendingDaily.text===$('dailyText').value.trim()&&pendingDaily.file===$('dailyPhoto').files[0])resetDailyForm();
+       pendingDaily=null;
+      }
+      if(action==='finish'){void preparePhotoThumbnail(row.id,epoch);await loadDailyCheckins();}
+      if(isCurrent(epoch))await showPending();
+     }catch(error){if(isCurrent(epoch))setStatus('dailyStatus',error.message);}
+     finally{dailyBusy=false;button.disabled=false;}
+    };
+    line.append(button);
+   }
+   box.append(line);
+  }
+  if(rows.length===50){
+   const more=document.createElement('button');more.type='button';more.textContent='加载更多';
+   more.onclick=()=>{more.remove();void showPending(offset+rows.length);};box.append(more);
+  }
+ }catch(error){if(isCurrent(epoch)&&request===pendingRequest)box.textContent=error.message;}
+}
+$('dailyPending').addEventListener('toggle',()=>{if($('dailyPending').open)void showPending();});
 function resetDailyForm(){
+ pendingDaily=null;
  editingDailyId=null;$('dailyForm').reset();$('dailyPhoto').disabled=false;$('dailySubmitBtn').textContent='在线发布日常打卡';
  $('dailyPreview').removeAttribute('src');$('dailyPreview').classList.remove('show');setStatus('dailyStatus','');syncRightRecordPanelsOnly();
 }
@@ -283,18 +327,21 @@ $('dailyForm').addEventListener('submit',async event=>{
  try{
   let result;
   if(id)result=await sb.from('daily_checkins').update({content:text}).eq('id',id).select('id');
-  else{
-   const recordId=crypto.randomUUID(),photo=await uploadImage(file,recordId);
-   if(!isCurrent(epoch))throw Error('登录已改变，请重新发布');
-   result=await sb.from('daily_checkins').insert({id:recordId,content:text,photo_key:null,photo_url:'',photo_path:photo.path}).select('id');
-   if(photo.path)thumbnailId=recordId;
+  else if(file){
+   if(pendingDaily?.text!==text||pendingDaily?.file!==file)pendingDaily={id:crypto.randomUUID(),text,file};
+   const recordId=pendingDaily.id;
+   const saved=await uploadImage(file,recordId,text);
+   if(!isCurrent(epoch)||!saved.ready)throw Error('请在待发布记录中重试。');
+   result={data:[saved]};thumbnailId=recordId;
+  }else{
+   result=await sb.from('daily_checkins').insert({id:crypto.randomUUID(),content:text,photo_key:null,photo_url:'',photo_path:''}).select('id');
   }
   if(result.error||!result.data?.length)throw result.error||Error('记录未保存');
   linked=true;if(!isCurrent(epoch))return;
   if(thumbnailId)void preparePhotoThumbnail(thumbnailId,epoch);
   resetDailyForm();await loadDailyCheckins();setStatus('dailyStatus','保存成功。');throwHearts();
  }catch(error){if(isCurrent(epoch)){setStatus('dailyStatus',linked?'日常已保存，页面刷新暂时失败。':error.message||'保存失败，请检查网络后重试。');}}
- finally{dailyBusy=false;$('dailySubmitBtn').disabled=false;}
+ finally{dailyBusy=false;$('dailySubmitBtn').disabled=false;if(isCurrent(epoch)&&file)void showPending();}
 });
 async function deleteDailyCheckin(id){
  const item=dailyRecords.find(r=>r.id===id&&r.author_id===currentProfile?.id);if(!item||dailyBusy||!confirm('确定删除自己的这条日常吗？'))return;
@@ -321,6 +368,6 @@ $('loadMoreDaily').addEventListener('click',loadMoreDailyCheckins);
 $('dailyList').addEventListener('submit',event=>{const form=event.target.closest('[data-comment-form]');if(!form)return;event.preventDefault();submitDailyComment(form);});
 const clearMoodData=window.clearPrivateData;
 window.clearPrivateData=()=>{
- clearMoodData?.();dailyRecords=[];legacySpotRecords=[];dailyComments=[];commentBusy.clear();for(const state of commentStates.values())state.request++;commentStates.clear();commentQueue=[];dailyRequest++;spotRequest++;dailyCursor=null;dailyHasMore=false;dailyPageBusy=false;editingDailyId=null;
+ clearMoodData?.();pendingRequest++;$('dailyPending').open=false;$('pendingList').replaceChildren();dailyRecords=[];legacySpotRecords=[];dailyComments=[];commentBusy.clear();for(const state of commentStates.values())state.request++;commentStates.clear();commentQueue=[];dailyRequest++;spotRequest++;dailyCursor=null;dailyHasMore=false;dailyPageBusy=false;editingDailyId=null;
  $('dailySourceNotices')?.replaceChildren();resetDailyForm();updatePagination();
 };
