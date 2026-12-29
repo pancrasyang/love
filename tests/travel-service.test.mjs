@@ -58,7 +58,11 @@ test('travel reserve/finalize retries keep one file and only manage the session 
         return json([row]);
       }
       if (!row || url.searchParams.get('author_id')!=='eq.'+row.author_id) return json([]);
-      if (options.method==='PATCH') Object.assign(row,JSON.parse(options.body));
+      if (options.method==='PATCH') {
+        const state=url.searchParams.get('state');
+        if(state && state!=='eq.'+row.state) return json([]);
+        Object.assign(row,JSON.parse(options.body));
+      }
       if (options.method==='DELETE') { row=null;deletes++; return json([{id}]); }
       return json([row]);
     }
@@ -86,14 +90,20 @@ test('travel reserve/finalize retries keep one file and only manage the session 
     assert.equal((await post('finalize-photo',{id})).payload.state,'ready');
     assert.equal((await post('reserve-photo',input)).payload.state,'ready');
     assert.equal(photoInserts,1);
+    // An old recovery dialog must not erase a photo archived in another tab.
+    assert.equal((await post('delete-photo',{id,confirm:true,expected_state:'pending'})).code,409);
+    assert.equal((await post('delete-photo',{id,confirm:true,expected_state:'deleting'})).code,409);
+    assert.equal((await post('delete-photo',{id,confirm:true})).code,400);
+    assert.equal(row.state,'ready');
+    assert(file);
     partnerView=true;
-    assert.equal((await post('delete-photo',{id,confirm:true})).code,404);
+    assert.equal((await post('delete-photo',{id,confirm:true,expected_state:'ready'})).code,404);
     partnerView=false;failDeletion=true;
-    assert.equal((await post('delete-photo',{id,confirm:true})).code,503);
+    assert.equal((await post('delete-photo',{id,confirm:true,expected_state:'ready'})).code,503);
     assert.equal(row.state,'deleting');
     assert(file);
     failDeletion=false;
-    assert.equal((await post('delete-photo',{id,confirm:true})).code,200);
+    assert.equal((await post('delete-photo',{id,confirm:true,expected_state:'deleting'})).code,200);
     assert.equal(deletes,1);
     assert(!file);
     process.env.VERCEL_ENV='preview';
@@ -136,4 +146,27 @@ test('strict travel map cover reports missing thumbnail without requesting the o
       if (value===undefined) delete process.env[key]; else process.env[key]=value;
     }
   }
+});
+
+test('catalog names are editable and reselecting a place updates its identity', async t=>{
+ const env={...process.env},previous=globalThis.fetch;
+ t.after(()=>{globalThis.fetch=previous;process.env=env;});
+ Object.assign(process.env,{SUPABASE_URL:'https://test.supabase.invalid',SUPABASE_PUBLISHABLE_KEY:'public',LOVE_PHOTO_STORAGE_READ_KEY:'fixture',LOVE_SESSION_SECRET:'test-secret-for-fixtures-32-characters'});
+ const from=response();
+ setSession(from,{access_token:'member',refresh_token:'refresh',expires_in:3600});
+ const cookie=from.headers.get('Set-Cookie').split(';')[0];
+ let row;
+ globalThis.fetch=async (url,options)=>{
+  if(url.endsWith('/user'))return json({id:author});
+  if(url.includes('profiles?'))return json([{id:author,role:'pengpeng'}]);
+  if(options.method!=='GET')row={...row,id:city,...JSON.parse(options.body)};
+  return json([row]);
+ };
+ const save=body=>call(travel,'POST','/api/travel?action=save-city',body,cookie);
+ const base={country_code:'CN',longitude:104.06,latitude:30.67};
+ const first=await save({...base,name:'成都'});
+ assert.equal(first.payload.catalog_id,1815286);
+ assert.equal((await save({...base,id:city,name:'成都之旅',catalog_id:1815286})).payload.name,'成都之旅');
+ assert.equal((await save({...base,id:city,name:'舟山',catalog_id:1886762})).payload.catalog_id,1886762);
+ assert.equal((await save({...base,id:city,name:'自定义地点',catalog_id:null})).payload.catalog_id,null);
 });

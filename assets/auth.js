@@ -25,7 +25,8 @@ function clearPrivateView(){
  $('dailyList').replaceChildren(); $('retryLogout').hidden=true;
  $('dailyForm').reset(); $('dailyPreview').removeAttribute('src'); $('dailyPreview').classList.remove('show');
  $('moodCalendarGrid').replaceChildren(); $('moodTodayNote').textContent='';
- closeMoodPopover(); closeLetter();
+ closeMoodPopover();
+ document.body.style.removeProperty('--private-cover');
  window.clearPrivateData?.();
  window.clearTravelView?.();
 }
@@ -54,6 +55,7 @@ async function restoreSession(){
    const hadPrivateView=currentProfile?.id===profile.id;
    currentProfile=profile;profileList=[profile,...profileList.filter(item=>item.id!==profile.id)];
    $('currentIdentity').textContent=`${profile.role==='pengpeng'?'☀️':'🌷'} ${profile.display_name}`;
+   if(!window.loadTravelView)document.body.style.setProperty('--private-cover','url("/api/site?asset=cover")');
    $('authGate').hidden=true;$('privateApp').hidden=false;$('loginPassword').value='';
    if($('dailyStatus').querySelector('.session-retry'))$('dailyStatus').replaceChildren();
    // Pause only after the server confirms the session. A temporary validation outage keeps the existing view alive.
@@ -113,5 +115,3 @@ function queueFocusRestore(){
 }
 window.addEventListener('focus',queueFocusRestore);
 window.addEventListener('pageshow',event=>{if(event.persisted)queueFocusRestore();});
-// Later feature scripts install their data loaders before this runs.
-if(clientReady())setTimeout(restoreSession,0);else showClientError();

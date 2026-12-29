@@ -23,3 +23,24 @@ test('new uploads use member-authenticated Supabase requests and return Storage 
   const uploaded=await a.run("uploadImage(new Blob(['test-image'],{type:'image/jpeg'}),'record')");assert.equal(uploaded.key,null);assert.equal(uploaded.path,'private/owner/record/photo.jpg');assert.equal(calls.length,2);assert(!calls.some(c=>String(c.url).includes('workers.dev')));
  }finally{await a.close();}
 });
+
+test('daily upload can resume after a lost finalize response without retransmitting bytes',async()=>{
+ const a=await app();
+ try{
+  a.login();await a.run('restoreSession()');
+  let uploads=0,finishes=0;
+  a.w.fetch=async(url,options)=>{
+   if(url==='/api/storage-upload'){
+    const body=JSON.parse(options.body);
+    if(body.action==='prepare')return Response.json({resume:uploads===1,upload_url:'https://storage.invalid/test'});
+    if(++finishes===1)throw Error('offline');
+    return Response.json({id:body.id,ready:true});
+   }
+   uploads++;return Response.json({});
+  };
+  const run=()=>a.run("uploadImage(new Blob(['photo'],{type:'image/jpeg'}),'record','test')");
+  await assert.rejects(run(),/offline/);
+  assert.equal((await run()).ready,true);
+  assert.equal(uploads,1);assert.equal(finishes,2);
+ }finally{await a.close()}
+});

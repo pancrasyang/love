@@ -1,18 +1,40 @@
 const mediaRequests=new Set();
 const thumbnailPreparing=new Map();
 const thumbnailAttempted=new Set();
-async function uploadImage(file,recordId){
+async function dailyUploadRequest(body,signal){
+ const response=await fetch('/api/storage-upload',{method:'POST',credentials:'same-origin',cache:'no-store',
+  headers:{'Content-Type':'application/json','X-Love-Request':'1'},body:JSON.stringify(body),signal});
+ const result=await response.json();
+ if(!response.ok)throw Object.assign(Error(result.error||'照片上传失败'),{code:result.code});
+ return result;
+}
+
+async function uploadImage(file,recordId,content){
  if(!file)return {key:null,path:''};
- if(!['image/jpeg','image/png','image/webp'].includes(file.type)||file.size>10*1024*1024)throw Error('请选择不超过 10MB 的 JPEG、PNG 或 WebP 照片。');
+ if(!['image/jpeg','image/png','image/webp'].includes(file.type)||!file.size||file.size>10*1024*1024)throw Error('请选择不超过 10MB 的 JPEG、PNG 或 WebP 照片。');
  const epoch=authEpoch,controller=new AbortController();mediaRequests.add(controller);
+ const {signal}=controller;
+ const finish=()=>dailyUploadRequest({action:'finish',id:recordId},signal);
  try{
-  const response=await fetch('/api/storage-upload',{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-Love-Request':'1'},body:JSON.stringify({id:recordId,type:file.type,size:file.size}),signal:controller.signal});
-  const body=await response.json();if(!isCurrent(epoch))throw Error('登录状态已改变');
-  if(!response.ok)throw Error(body.error||'照片上传失败');const {data:{session},error}=await sb.auth.getSession();
+  const submission=content!==undefined;
+  const body=await dailyUploadRequest({id:recordId,type:file.type,size:file.size,...(submission?{action:'prepare',content}:{})},signal);
+  if(!isCurrent(epoch))throw Error('登录状态已改变');
+  if(body.ready)return body;
+  if(body.resume){
+   try{return await finish();}catch(error){if(error.code!=='DAILY_UPLOAD_MISSING')throw error;}
+  }
+  const {data:{session},error}=await sb.auth.getSession();
   if(error||!session||!isCurrent(epoch))throw Error('请重新登录');
-  const upload=await fetch(body.upload_url,{method:'POST',cache:'no-store',headers:{'Content-Type':file.type,apikey:body.upload_key,Authorization:'Bearer '+session.access_token,'x-upsert':'false'},body:file,signal:controller.signal});
-  await upload.body?.cancel();if(!isCurrent(epoch))throw Error('登录状态已改变');
-  if(!upload.ok)throw Error('照片上传失败，请稍后重试');return {key:null,path:body.path};
+  let upload;
+  try{
+   upload=await fetch(body.upload_url,{method:'POST',cache:'no-store',headers:{'Content-Type':file.type,apikey:body.upload_key,
+    Authorization:'Bearer '+session.access_token,'x-upsert':'false'},body:file,signal});
+   await upload.body?.cancel();
+  }catch(error){if(!submission||signal.aborted)throw error;}
+  if(!isCurrent(epoch))throw Error('登录状态已改变');
+  if(submission)return await finish();
+  if(!upload.ok)throw Error('照片上传失败，请稍后重试');
+  return {key:null,path:body.path};
  }finally{mediaRequests.delete(controller);}
 }
 
@@ -87,6 +109,7 @@ async function preparePhotoThumbnail(id,epoch,kind='daily'){
     if(response.ok){
      await response.body?.cancel();
      if(!isCurrent(epoch)||controller.signal.aborted)return false;
+     if(kind==='travel')window.dispatchEvent(new CustomEvent('travel-thumbnail-ready',{detail:id}));
      for(const suffix of [':thumbnail',':thumbnail-only']){
       const job=photoJobs.get('storage-v1:'+kind+':'+id+suffix);
       if(!job)continue;
@@ -183,7 +206,7 @@ function resetPhotoLoads(){
   photoObserver?.unobserve(img);
   img.onerror=null;
   img.removeAttribute('src');
-  if(img.nextElementSibling?.matches('.photo-retry'))img.nextElementSibling.remove();
+  if(photoRetryAnchor(img).nextElementSibling?.matches('.photo-retry'))photoRetryAnchor(img).nextElementSibling.remove();
  }
  photoJobs.clear();
  photoBindings.clear();
@@ -434,6 +457,9 @@ function photoPainted(img,job,url){
  if(img.complete&&img.naturalWidth)painted();else img.addEventListener('load',painted,{once:true});
 }
 
+function photoRetryAnchor(img){
+ return img.closest('.travel-photo-view')||img;
+}
 function showPhoto(job){
  if(!job.blob||photoPaused||!photoIsCurrent(job))return;
  if(!job.blobURL)job.blobURL=URL.createObjectURL(job.blob);
@@ -443,7 +469,7 @@ function showPhoto(job){
   img.alt='私人照片';
   img.dataset.photoState='ready';
   photoPainted(img,job,job.blobURL);
-  if(img.nextElementSibling?.matches('.photo-retry'))img.nextElementSibling.remove();
+  if(photoRetryAnchor(img).nextElementSibling?.matches('.photo-retry'))photoRetryAnchor(img).nextElementSibling.remove();
  }
 }
 
@@ -457,19 +483,20 @@ function showPhotoFailure(job,error){
   if(!preserve)img.removeAttribute('src');
   img.dataset.photoState='error';
   if(!preserve)img.alt=error.message||'照片暂时无法加载';
-  if(job.kind==='travel'&&job.variant==='thumbnail')continue;
-  if(img.nextElementSibling?.matches('.photo-retry'))continue;
+  if(job.thumbnailOnly)continue;
+  const anchor=photoRetryAnchor(img);
+  if(anchor.nextElementSibling?.matches('.photo-retry'))continue;
   const button=document.createElement('button');
   button.type='button';
   button.className='ghost small-button photo-retry';
-  button.textContent='重试照片';
+  button.textContent=anchor===img?'重试照片':'缩略图不可用，重试';
   button.onclick=()=>{
    if(!photoIsCurrent(job)||job.state!=='error')return;
    button.remove();
    job.state='idle';job.asset=undefined;job.retries=0;job.versionRechecked=false;
    schedulePhotos();
   };
-  img.after(button);
+  anchor.after(button);
  }
 }
 
@@ -531,6 +558,18 @@ function loadVisiblePhoto(job){
  });
 }
 
+// The observer already includes a 300px prefetch margin. Release offscreen
+// gallery blobs; re-entry passes through metadata validation and IndexedDB.
+function releaseOffscreenTravel(job){
+ if(job.kind!=='travel'||job.variant!=='thumbnail'||photoVisible(job))return;
+ job.cancelRead?.();
+ if(job.state!=='ready')return;
+ for(const img of job.images){
+  img.removeAttribute('src');delete img.dataset.photoState;
+ }
+ removePhotoURL(job);
+ job.state='idle';job.asset=undefined;job.thumbnailUpgrade=false;
+}
 const photoObserver=typeof IntersectionObserver==='function'?new IntersectionObserver(entries=>{
  const changed=new Set();
  for(const {target,isIntersecting} of entries){
@@ -541,6 +580,7 @@ const photoObserver=typeof IntersectionObserver==='function'?new IntersectionObs
  for(const job of changed){
   if(photoVisible(job))continue;
   job.cancelRead?.();
+  releaseOffscreenTravel(job);
   if(job.thumbnailUpgrade&&['ready','idle'].includes(job.state)){
    job.state='idle';job.asset=undefined;job.thumbnailUpgrade=false;
   }
@@ -553,6 +593,7 @@ function updateFallbackVisibility(){
   const rect=img.getBoundingClientRect();
   img._photoVisible=rect.bottom>=-300&&rect.top<=innerHeight+300;
  }
+ for(const job of photoJobs.values())releaseOffscreenTravel(job);
  schedulePhotos();
 }
 
@@ -617,7 +658,7 @@ async function forgetCachedPhoto(id,kind='daily'){
 async function updatePhotoCacheStatus(){
  const profile=currentProfile;
  const status=$('photoCacheStatus');
- if(!profile||!status)return;
+ if(!profile||!status||window.loadTravelView)return;
  const stats=await photoCache.stats();
  if(currentProfile===profile&&status.isConnected){
   status.textContent=stats.available?'本机照片缓存 '+(stats.bytes/1048576).toFixed(1)+'MB / 200MB':'照片缓存暂不可用，使用按需读取';

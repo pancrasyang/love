@@ -10,6 +10,8 @@ from zipfile import ZipFile
 
 OUT = Path('assets/travel')
 HAN = re.compile(r'^[\u3400-\u9fff· ]{2,40}$')
+# Regional nicknames, old place names and districts are search aliases.
+CANONICAL = {1815286: '成都', 1815251: '江阴', 1886762: '舟山', 7283386: '常熟', 1808956: '长治', 1816269: '百色', 1813253: '丽江', 1815577: '长沙', 1809461: '贵阳', 1806776: '惠州', 2038180: '长春'}
 COMMON = {
     'Beijing': '北京', 'Shanghai': '上海', 'Guangzhou': '广州', 'Shenzhen': '深圳',
     'Hong Kong': '香港', 'Macao': '澳门', 'Taipei': '台北', 'Chongqing': '重庆',
@@ -48,7 +50,10 @@ def city_rows(archive, region_file):
             chinese = aliases[0]
         if country == 'CN' and chinese.endswith('市') and len(chinese) > 2:
             chinese = chinese[:-1]
-        aliases = [alias for alias in aliases if alias != chinese][:12]
+        if int(identifier) in CANONICAL:
+            aliases = list(dict.fromkeys([chinese, *aliases]))
+            chinese = CANONICAL[int(identifier)]
+        aliases = [alias for alias in aliases if alias and alias != chinese][:12]
         if ascii_name and name != ascii_name:
             aliases.append(name)
         region = regions.get(f'{country}.{row[10]}', '')

@@ -3,7 +3,9 @@ import {createHash} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 const base=JSON.parse(readFileSync('tests/baseline.json'));
-assert.equal(createHash('sha256').update(readFileSync('letter.html')).digest('hex'),base.letter_sha256,'letter.html changed');
+const shell=readFileSync('letter.html','utf8');
+assert.equal(createHash('sha256').update(shell).digest('hex'),base.letter_shell_sha256,'Check the private letter template');
+assert(!/const (?:password|text)=/.test(shell)&&shell.includes('/api/site?asset=letter'),'Keep the original outside dist');
 for (const file of ['index.html','letter.html']) {
  const html=readFileSync(file,'utf8');
  assert(html.trim().endsWith('</html>'),file+' truncated');
@@ -13,4 +15,4 @@ function check(dir){for(const e of readdirSync(dir,{withFileTypes:true})){if(e.n
 check('.');
 execFileSync(process.execPath,['scripts/build-worker.mjs','--check'],{stdio:'inherit'});
 execFileSync(process.execPath,['scripts/build-sdk.mjs','--check'],{stdio:'inherit'});
-console.log('JS syntax, HTML endings, and original letter SHA-256 passed');
+console.log('JS syntax, HTML endings, and private letter shell passed');

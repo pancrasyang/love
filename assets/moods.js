@@ -72,4 +72,9 @@ $('refreshMoods').addEventListener('click',loadMoods);
 window.loadPrivateData=async()=>{await Promise.all([loadDailyCheckins(),loadMoods()]);};
 window.refreshPrivateData=async()=>{await Promise.all([refreshDailyCheckins(),loadMoods()]);};
 window.clearPrivateData=()=>{moodRecords=[];moodRequest++;$('moodViewBox').replaceChildren();$('moodNoteInput').value='';$('moodTodayText').textContent='';$('moodTodayIcon').textContent='♡';};
-setInterval(()=>{if(currentProfile&&!document.hidden)refreshPrivateData();},30000);
+let refreshingPage=false;
+setInterval(async()=>{
+ if(!currentProfile||document.hidden||window.loadTravelView||refreshingPage||restoreFlight||dailyPageBusy)return;
+ refreshingPage=true;
+ try{await refreshPrivateData();}finally{refreshingPage=false;}
+},30000);

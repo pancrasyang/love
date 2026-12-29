@@ -8,3 +8,5 @@ node_modules/
 migration-report*.json
 dist/
 supabase/.temp/
+
+*.private.json

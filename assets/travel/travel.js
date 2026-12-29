@@ -44,7 +44,7 @@ function createPage(root, owner) {
   const uploadForm = byId('travelUploadForm');
   const photoForm = byId('travelPhotoForm');
   let cities = [], citySignature, current = null, currentInfo, selection, albumGroups = new Map();
-  let visiblePhotos = [], albumOffset = 0, hasMore = false, loadingPhotos = null, overviewRequest = 0;
+  let visiblePhotos = [], photoIds = new Set(), albumCursor = null, hasMore = false, loadingPhotos = null, overviewRequest = 0;
   let map, mapRequest, focusOnLoad, editCity, editPhoto, catalogId, searchToken = 0, searchTimer;
   const formatPlace = (code, region) => [countryName(code), region].filter(Boolean).join(' · ');
   const hydrate = () => { if (!signal.aborted) void hydratePrivatePhotos(); };
@@ -117,6 +117,13 @@ function createPage(root, owner) {
     if (citySignature === signature) return;
     citySignature = signature;
     cities = all;
+    if (current && !cities.some(city => city.id === current)) {
+      selection?.abort(); closeOriginalPhoto();
+      current = null; currentInfo = null; focusOnLoad = null;
+      map?.select(null);
+      resetPhotos();
+      byId('travelAlbum').hidden = true;
+    }
     updateStats();
     updateCards();
     setOptions(field(uploadForm, 'city_id'));
@@ -124,6 +131,12 @@ function createPage(root, owner) {
     map?.setCities(cities);
   }
 
+  let coverTimer;
+  window.addEventListener('travel-thumbnail-ready', event => {
+    if (currentInfo?.city.cover_photo_id !== event.detail) return;
+    clearTimeout(coverTimer);
+    coverTimer = setTimeout(() => void overview().catch(report), 150);
+  }, {signal});
   function clusterMenu(group) {
     const list = byId('travelCluster');
     list.replaceChildren(...group.map(city => button(city.name, 'map-city', {city: city.id})), button('关闭', 'close-cluster'));
@@ -164,14 +177,15 @@ function createPage(root, owner) {
     }
   }
   function resetPhotos() {
-    visiblePhotos = []; albumGroups = new Map(); albumOffset = 0; hasMore = false; loadingPhotos = null;
+    visiblePhotos = []; photoIds.clear(); albumGroups = new Map(); albumCursor = null; hasMore = false; loadingPhotos = null;
     byId('travelPhotoGroups').replaceChildren();
     byId('travelMore').hidden = true;
     byId('travelMore').disabled = false;
     hydrate();
   }
   function addPhoto(row) {
-    if (visiblePhotos.some(item => item.id === row.id)) return;
+    if (photoIds.has(row.id)) return;
+    photoIds.add(row.id);
     visiblePhotos.push(row);
     const groupName = row.travel_date || '';
     let grid = albumGroups.get(groupName);
@@ -203,11 +217,11 @@ function createPage(root, owner) {
     const selectionSignal = selection.signal;
     const more = byId('travelMore');
     more.disabled = true;
-    const params = {city: current, order: byId('travelSort').value, offset: albumOffset};
-    const flight = request('photos', {params, scope: selectionSignal}).then(({photos, more: remaining}) => {
+    const params = {city: current, order: byId('travelSort').value, ...albumCursor};
+    const flight = request('photos', {params, scope: selectionSignal}).then(({photos, cursor}) => {
       for (const row of photos) addPhoto(row);
-      albumOffset += photos.length;
-      hasMore = remaining;
+      albumCursor = cursor;
+      hasMore = Boolean(cursor);
       more.hidden = !hasMore;
       status(albumStatus, visiblePhotos.length ? '' : '这座城市还没有旅行照片。');
       hydrate();
@@ -276,18 +290,19 @@ function createPage(root, owner) {
     fields.hidden = fields.disabled = false;
     byId('travelSaveCity').hidden = false;
     for (const name of ['name', 'name_en', 'country_code', 'region', 'longitude', 'latitude', 'first_date', 'description']) {
-      field(cityForm, name).value = values[name] ?? '';
+      field(cityForm, name).value = values[name] ?? (editCity && ['first_date','description'].includes(name) ? field(cityForm, name).value : '');
     }
   }
   function openCityForm(existing) {
     editCity = existing;
-    catalogId = null;
+    catalogId = existing?.catalog_id ?? null;
     cityForm.reset();
     status(formMessage(cityForm));
     byId('travelCityResults').replaceChildren();
     byId('travelSearchStatus').textContent = '';
     byId('travelCityTitle').textContent = existing ? '编辑城市' : '添加城市';
-    byId('travelSearchPane').hidden = Boolean(existing);
+    byId('travelSearchPane').hidden = false;
+    byId('travelSearchStatus').textContent = existing ? '修改显示名保留原地点。更换城市时请重新搜索或手动录入。' : '';
     byId('travelDeleteCity').hidden = !existing;
     byId('travelSaveCity').hidden = !existing;
     const fields = byId('travelCityFields');
@@ -345,33 +360,42 @@ function createPage(root, owner) {
       }
     }).catch(() => {});
   }
-  const uploadRows = new Map();
-  function renderUpload(items) {
-    byId('travelUploadProgress').hidden = false;
-    const list = byId('travelUploadList');
-    if (items[0] !== uploadRows.get(0)?.item) { uploadRows.clear(); list.replaceChildren(); }
-    let progress = 0, completed = 0, errors = 0;
-    for (const item of items) {
-      progress += item.progress;
-      completed += Number(item.status === 'ready');
-      errors += Number(item.status === 'error');
-      let row = uploadRows.get(item.index);
-      if (!row) {
+  const uploadRows = new Map(), dirtyRows = new Set();
+  let uploadFrame = 0, latestStats;
+  function renderUpload(items, changed, stats) {
+    latestStats = stats;
+    if (!changed) {
+      byId('travelUploadProgress').hidden = false;
+      const list = byId('travelUploadList');
+      dirtyRows.clear(); uploadRows.clear();
+      const fragment = document.createDocumentFragment();
+      for (const item of items) {
         const text = element('div');
-        const detail = element('p', 'travel-note');
-        text.append(element('strong', null, item.file.name), detail);
+        const detail = element('p', 'travel-note', item.detail);
+        text.append(element('strong', null, item.name), detail);
         const retry = button('重试', 'retry-upload', {index: String(item.index)});
+        retry.hidden = true;
         const line = element('li', 'travel-file-row');
-        line.append(text, retry); list.append(line);
-        row = {item, detail, retry};
-        uploadRows.set(item.index, row);
+        line.append(text, retry); fragment.append(line);
+        uploadRows.set(item.index, {detail, retry});
       }
-      row.detail.textContent = `${item.detail}${item.status === 'active' ? ` · ${item.progress}%` : ''}`;
-      row.retry.hidden = item.status !== 'error';
-    }
-    byId('travelBatchProgress').value = items.length ? progress / items.length : 0;
-    byId('travelBatchCount').textContent = `${completed} / ${items.length} 张已归档${errors ? ` · ${errors} 张待重试` : ''}`;
-    uploadForm.querySelector('[type="submit"]').disabled = items.some(item => item.status === 'active' || item.status === 'queued');
+      list.replaceChildren(fragment);
+    } else dirtyRows.add(changed);
+    if (uploadFrame) return;
+    uploadFrame = requestAnimationFrame(() => {
+      uploadFrame = 0;
+      if (signal.aborted) return;
+      for (const item of dirtyRows) {
+        const row = uploadRows.get(item.index);
+        row.detail.textContent = `${item.detail}${item.status === 'active' ? ` · ${item.progress}%` : ''}`;
+        row.retry.hidden = item.status !== 'error';
+      }
+      dirtyRows.clear();
+      const {completed, errors, progress} = latestStats;
+      byId('travelBatchProgress').value = progress;
+      byId('travelBatchCount').textContent = `${completed} / ${uploadRows.size} 张已归档${errors ? ` · ${errors} 张待重试` : ''}`;
+      uploadForm.querySelector('[type="submit"]').disabled = uploads.busy;
+    });
   }
   const uploads = createUploadQueue({request: post, signal, update: renderUpload, ready: queueTravelThumbnail,
     async session() {
@@ -424,18 +448,27 @@ function createPage(root, owner) {
     byId('travelGroupsDialog').showModal();
   }
   async function removeRecord(action, id, prompt, feedback) {
+    let token;
+    if (action !== 'delete-photo') {
+      const kind = action === 'delete-city' ? 'city' : 'album';
+      const plan = await request('delete-plan', {params: {kind, id}});
+      token = plan.token;
+      const label = kind === 'city' ? plan.title + '及所有日期分组' : dateText(plan.title) + '分组';
+      prompt = `删除${label}？将永久删除 ${plan.total - plan.pending} 张已归档照片和 ${plan.pending} 条待处理记录的原图及缩略图。`;
+    }
     if (!window.confirm(prompt)) return false;
     status(feedback, '正在删除…');
     let result;
     do {
-      result = await post(action, {id, confirm: true});
+      result = await post(action, {id, confirm: true, token, expected_state: token ? undefined : 'ready'});
+      token = result.token;
       for (const photo of result.removed || []) await forgetCachedPhoto(photo, 'travel');
     } while (!result.done);
     return true;
   }
   async function removeCity() {
-    const city = cities.find(row => row.id === editCity.id);
-    const deleted = await removeRecord('delete-city', city.id, `删除 ${city.name}？这会删除其日期分组及 ${city.photo_count} 张已归档照片，也会清理待处理文件。`, formMessage(cityForm));
+    const city = editCity;
+    const deleted = await removeRecord('delete-city', city.id, null, formMessage(cityForm));
     if (!deleted) return;
     byId('travelCityDialog').close();
     selection?.abort(); current = null; currentInfo = null;
@@ -445,8 +478,8 @@ function createPage(root, owner) {
     await overview();
   }
   async function removeAlbum(trigger) {
-    const {id, total, date} = trigger.dataset;
-    if (!await removeRecord('delete-album', id, `删除 ${date} 分组？这会删除该分组的 ${total} 张照片及待处理文件。`, byId('travelGroupStatus'))) return;
+    const {id} = trigger.dataset;
+    if (!await removeRecord('delete-album', id, null, byId('travelGroupStatus'))) return;
     byId('travelGroupsDialog').close();
     await refreshSelected();
   }
@@ -461,7 +494,7 @@ function createPage(root, owner) {
   function renderUsage(usage) {
     const box = byId('travelStorageUsage');
     const rows = element('dl', 'travel-storage-rows');
-    for (const [key, name] of Object.entries({daily_original: '日常原图', daily_thumbnail: '日常缩略图', travel_original: '旅行原图', travel_thumbnail: '旅行缩略图', other_bytes: '历史及其他文件', bucket_bytes: '照片桶合计'})) {
+    for (const [key, name] of Object.entries({daily_original: '日常原图', daily_thumbnail: '日常缩略图', travel_original: '旅行原图', travel_thumbnail: '旅行缩略图', pending_bytes: '日常待发布原图', backup_bytes: '日常保留备份及未关联文件', other_bytes: '历史及其他文件', bucket_bytes: '照片桶合计'})) {
       rows.append(element('dt', null, name), element('dd', null, sizeText(usage[key])));
     }
     box.replaceChildren(rows, element('p', 'travel-note', Number(usage.bucket_bytes) >= 800000000 ?
@@ -480,7 +513,7 @@ function createPage(root, owner) {
       detail.append(element('strong', null, `${place} · ${sizeText(row.bytes)}`), element('p', 'travel-note', row.state === 'pending' ? '待归档' : '待清理'));
       const actions = element('div', 'travel-actions');
       if (row.state === 'pending') actions.append(button('继续归档', 'recover-photo', {id: row.id}));
-      actions.append(button('清理文件', 'discard-photo', {id: row.id}));
+      actions.append(button(row.state === 'pending' ? '放弃上传' : '继续清理', 'discard-photo', {id: row.id, state: row.state}));
       record.append(detail, actions); box.append(record);
     }
     if (rows.length === 100) box.append(button('加载更多记录', 'more-recovery', {offset: String(offset + rows.length)}));
@@ -518,7 +551,14 @@ function createPage(root, owner) {
     },
     async 'discard-photo'(trigger) {
       if (!window.confirm('清理这条未完成记录和已写入的文件？')) return;
-      await post('delete-photo', {id: trigger.dataset.id, confirm: true});
+      try {
+        await post('delete-photo', {id: trigger.dataset.id, confirm: true, expected_state: trigger.dataset.state});
+      } catch (error) {
+        if (['TRAVEL_CONFLICT','TRAVEL_NOT_FOUND'].includes(error.code)) {
+          await Promise.allSettled([renderRecovery(), refreshSelected()]);
+        }
+        throw error;
+      }
       await forgetCachedPhoto(trigger.dataset.id, 'travel');
       await Promise.all([renderRecovery(), refreshSelected()]);
     }
@@ -536,7 +576,10 @@ function createPage(root, owner) {
   }, {signal});
   const country = field(cityForm, 'country_code');
   country.replaceChildren(new Option('选择国家或地区', ''), ...labels.map(([code, label]) => new Option(label, code)));
-  country.onchange = () => { catalogId = null; };
+  country.onchange = () => {
+    catalogId = null;
+    byId('travelSearchStatus').textContent = '已切换为手动录入，请核对城市名称和经纬度。';
+  };
   byId('travelCitySearch').addEventListener('input', () => {
     clearTimeout(searchTimer);
     searchToken++;
@@ -561,7 +604,15 @@ function createPage(root, owner) {
       resumePhotoLoads(owner);
       root.hidden = false;
       openMap();
-      void overview().catch(error => {
+      const selected = current;
+      const before = cities.find(city => city.id === selected);
+      void overview().then(() => {
+        if (!current || selected !== current || signal.aborted || document.querySelector('dialog[open]')) return;
+        const after = cities.find(city => city.id === current);
+        if (after && before && JSON.stringify(before) !== JSON.stringify(after)) {
+          return openCity(current, {scroll: false, resetSort: false});
+        }
+      }).catch(error => {
         report(error);
         if (!signal.aborted) {
           const retry = button('重新加载', 'retry-overview');
@@ -571,8 +622,8 @@ function createPage(root, owner) {
       });
     },
     clear() {
-      life.abort(); selection?.abort(); clearTimeout(searchTimer);
-      map?.dispose(); root.replaceChildren(); root.hidden = true;
+      life.abort(); selection?.abort(); clearTimeout(searchTimer); clearTimeout(coverTimer);
+      cancelAnimationFrame(uploadFrame); map?.dispose(); root.replaceChildren(); root.hidden = true;
     }
   };
 }
