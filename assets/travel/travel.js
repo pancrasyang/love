@@ -131,6 +131,12 @@ function createPage(root, owner) {
     map?.setCities(cities);
   }
 
+  let coverTimer;
+  window.addEventListener('travel-thumbnail-ready', event => {
+    if (currentInfo?.city.cover_photo_id !== event.detail) return;
+    clearTimeout(coverTimer);
+    coverTimer = setTimeout(() => void overview().catch(report), 150);
+  }, {signal});
   function clusterMenu(group) {
     const list = byId('travelCluster');
     list.replaceChildren(...group.map(city => button(city.name, 'map-city', {city: city.id})), button('关闭', 'close-cluster'));
@@ -284,18 +290,19 @@ function createPage(root, owner) {
     fields.hidden = fields.disabled = false;
     byId('travelSaveCity').hidden = false;
     for (const name of ['name', 'name_en', 'country_code', 'region', 'longitude', 'latitude', 'first_date', 'description']) {
-      field(cityForm, name).value = values[name] ?? '';
+      field(cityForm, name).value = values[name] ?? (editCity && ['first_date','description'].includes(name) ? field(cityForm, name).value : '');
     }
   }
   function openCityForm(existing) {
     editCity = existing;
-    catalogId = null;
+    catalogId = existing?.catalog_id ?? null;
     cityForm.reset();
     status(formMessage(cityForm));
     byId('travelCityResults').replaceChildren();
     byId('travelSearchStatus').textContent = '';
     byId('travelCityTitle').textContent = existing ? '编辑城市' : '添加城市';
-    byId('travelSearchPane').hidden = Boolean(existing);
+    byId('travelSearchPane').hidden = false;
+    byId('travelSearchStatus').textContent = existing ? '修改显示名保留原地点。更换城市时请重新搜索或手动录入。' : '';
     byId('travelDeleteCity').hidden = !existing;
     byId('travelSaveCity').hidden = !existing;
     const fields = byId('travelCityFields');
@@ -353,33 +360,42 @@ function createPage(root, owner) {
       }
     }).catch(() => {});
   }
-  const uploadRows = new Map();
-  function renderUpload(items) {
-    byId('travelUploadProgress').hidden = false;
-    const list = byId('travelUploadList');
-    if (items[0] !== uploadRows.get(0)?.item) { uploadRows.clear(); list.replaceChildren(); }
-    let progress = 0, completed = 0, errors = 0;
-    for (const item of items) {
-      progress += item.progress;
-      completed += Number(item.status === 'ready');
-      errors += Number(item.status === 'error');
-      let row = uploadRows.get(item.index);
-      if (!row) {
+  const uploadRows = new Map(), dirtyRows = new Set();
+  let uploadFrame = 0, latestStats;
+  function renderUpload(items, changed, stats) {
+    latestStats = stats;
+    if (!changed) {
+      byId('travelUploadProgress').hidden = false;
+      const list = byId('travelUploadList');
+      dirtyRows.clear(); uploadRows.clear();
+      const fragment = document.createDocumentFragment();
+      for (const item of items) {
         const text = element('div');
-        const detail = element('p', 'travel-note');
-        text.append(element('strong', null, item.file.name), detail);
+        const detail = element('p', 'travel-note', item.detail);
+        text.append(element('strong', null, item.name), detail);
         const retry = button('重试', 'retry-upload', {index: String(item.index)});
+        retry.hidden = true;
         const line = element('li', 'travel-file-row');
-        line.append(text, retry); list.append(line);
-        row = {item, detail, retry};
-        uploadRows.set(item.index, row);
+        line.append(text, retry); fragment.append(line);
+        uploadRows.set(item.index, {detail, retry});
       }
-      row.detail.textContent = `${item.detail}${item.status === 'active' ? ` · ${item.progress}%` : ''}`;
-      row.retry.hidden = item.status !== 'error';
-    }
-    byId('travelBatchProgress').value = items.length ? progress / items.length : 0;
-    byId('travelBatchCount').textContent = `${completed} / ${items.length} 张已归档${errors ? ` · ${errors} 张待重试` : ''}`;
-    uploadForm.querySelector('[type="submit"]').disabled = items.some(item => item.status === 'active' || item.status === 'queued');
+      list.replaceChildren(fragment);
+    } else dirtyRows.add(changed);
+    if (uploadFrame) return;
+    uploadFrame = requestAnimationFrame(() => {
+      uploadFrame = 0;
+      if (signal.aborted) return;
+      for (const item of dirtyRows) {
+        const row = uploadRows.get(item.index);
+        row.detail.textContent = `${item.detail}${item.status === 'active' ? ` · ${item.progress}%` : ''}`;
+        row.retry.hidden = item.status !== 'error';
+      }
+      dirtyRows.clear();
+      const {completed, errors, progress} = latestStats;
+      byId('travelBatchProgress').value = progress;
+      byId('travelBatchCount').textContent = `${completed} / ${uploadRows.size} 张已归档${errors ? ` · ${errors} 张待重试` : ''}`;
+      uploadForm.querySelector('[type="submit"]').disabled = uploads.busy;
+    });
   }
   const uploads = createUploadQueue({request: post, signal, update: renderUpload, ready: queueTravelThumbnail,
     async session() {
@@ -553,7 +569,10 @@ function createPage(root, owner) {
   }, {signal});
   const country = field(cityForm, 'country_code');
   country.replaceChildren(new Option('选择国家或地区', ''), ...labels.map(([code, label]) => new Option(label, code)));
-  country.onchange = () => { catalogId = null; };
+  country.onchange = () => {
+    catalogId = null;
+    byId('travelSearchStatus').textContent = '已切换为手动录入，请核对城市名称和经纬度。';
+  };
   byId('travelCitySearch').addEventListener('input', () => {
     clearTimeout(searchTimer);
     searchToken++;
@@ -588,8 +607,8 @@ function createPage(root, owner) {
       });
     },
     clear() {
-      life.abort(); selection?.abort(); clearTimeout(searchTimer);
-      map?.dispose(); root.replaceChildren(); root.hidden = true;
+      life.abort(); selection?.abort(); clearTimeout(searchTimer); clearTimeout(coverTimer);
+      cancelAnimationFrame(uploadFrame); map?.dispose(); root.replaceChildren(); root.hidden = true;
     }
   };
 }

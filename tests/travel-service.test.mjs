@@ -147,3 +147,26 @@ test('strict travel map cover reports missing thumbnail without requesting the o
     }
   }
 });
+
+test('catalog names are editable and reselecting a place updates its identity', async t=>{
+ const env={...process.env},previous=globalThis.fetch;
+ t.after(()=>{globalThis.fetch=previous;process.env=env;});
+ Object.assign(process.env,{SUPABASE_URL:'https://test.supabase.invalid',SUPABASE_PUBLISHABLE_KEY:'public',LOVE_PHOTO_STORAGE_READ_KEY:'fixture',LOVE_SESSION_SECRET:'test-secret-for-fixtures-32-characters'});
+ const from=response();
+ setSession(from,{access_token:'member',refresh_token:'refresh',expires_in:3600});
+ const cookie=from.headers.get('Set-Cookie').split(';')[0];
+ let row;
+ globalThis.fetch=async (url,options)=>{
+  if(url.endsWith('/user'))return json({id:author});
+  if(url.includes('profiles?'))return json([{id:author,role:'pengpeng'}]);
+  if(options.method!=='GET')row={...row,id:city,...JSON.parse(options.body)};
+  return json([row]);
+ };
+ const save=body=>call(travel,'POST','/api/travel?action=save-city',body,cookie);
+ const base={country_code:'CN',longitude:104.06,latitude:30.67};
+ const first=await save({...base,name:'成都'});
+ assert.equal(first.payload.catalog_id,1815286);
+ assert.equal((await save({...base,id:city,name:'成都之旅',catalog_id:1815286})).payload.name,'成都之旅');
+ assert.equal((await save({...base,id:city,name:'舟山',catalog_id:1886762})).payload.catalog_id,1886762);
+ assert.equal((await save({...base,id:city,name:'自定义地点',catalog_id:null})).payload.catalog_id,null);
+});

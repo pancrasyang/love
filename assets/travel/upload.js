@@ -33,14 +33,22 @@ function sendFile(upload, file, token, signal, update) {
 }
 
 export function createUploadQueue({request, session, signal, update, ready, idle}) {
-  let items = [], active = 0;
+  let items = [], active = 0, waiting = [], next = 0;
+  let completed = 0, errors = 0, progress = 0;
+  function notify(item) {
+    if (item) {
+      progress += item.progress - item.previous;
+      item.previous = item.progress;
+    }
+    update(items, item, {completed, errors, progress: items.length ? progress / items.length : 0});
+  }
   async function process(item) {
     const {file, cityId, date} = item;
     if (!TYPES.has(file.type) || !file.size || file.size > MAX_SIZE) throw Error('仅支持单张 10 MB 以内的 JPEG、PNG 或 WebP。');
     item.hash ||= await fingerprint(file);
     signal.throwIfAborted();
     item.detail = '准备上传';
-    update(items);
+    notify(item);
     const upload = await request('reserve-photo', {city_id: cityId, travel_date: date, sha256: item.hash, type: file.type, size: file.size});
     if (upload.state === 'ready') return upload.id;
     if (upload.resume || item.uploaded) {
@@ -53,16 +61,16 @@ export function createUploadQueue({request, session, signal, update, ready, idle
     }
     const token = await session();
     item.detail = '上传原图';
-    update(items);
+    notify(item);
     let uploadError;
     try {
-      await sendFile(upload, file, token, signal, ratio => { item.progress = Math.min(95, Math.round(ratio * 95)); update(items); });
+      await sendFile(upload, file, token, signal, ratio => { item.progress = Math.min(95, Math.round(ratio * 95)); notify(item); });
       item.uploaded = true;
       item.progress = 95;
     } catch (error) { uploadError = error; }
     signal.throwIfAborted();
     item.detail = '核验并归档';
-    update(items);
+    notify(item);
     try {
       await request('finalize-photo', {id: upload.id});
     } catch (error) {
@@ -73,27 +81,30 @@ export function createUploadQueue({request, session, signal, update, ready, idle
   function run() {
     if (signal.aborted) return;
     while (active < UPLOAD_CONCURRENCY) {
-      const item = items.find(candidate => candidate.status === 'queued');
-      if (!item) break;
+      if (next >= waiting.length) break;
+      const item = waiting[next++];
       active++;
       item.status = 'active';
       item.detail = '读取文件';
-      update(items);
+      notify(item);
       void process(item).then(id => {
         if (signal.aborted) return;
         item.status = 'ready';
         item.progress = 100;
         item.detail = '已归档';
+        item.file = null;
+        completed++;
         ready(id);
       }).catch(error => {
         if (signal.aborted) return;
+        errors++;
         item.status = 'error';
         item.detail = error.message || '上传失败，请重试。';
       }).finally(() => {
         active--;
         if (signal.aborted) return;
-        update(items);
-        if (!active && items.every(row => row.status !== 'queued')) idle(items);
+        notify(item);
+        if (!active && next >= waiting.length) idle(items);
         run();
       });
     }
@@ -102,16 +113,21 @@ export function createUploadQueue({request, session, signal, update, ready, idle
     get busy() { return active > 0; },
     start(files, cityId, date) {
       if (active) return;
-      items = files.map((file, index) => ({file, index, cityId, date, status: 'queued', progress: 0, detail: '等待上传'}));
-      update(items);
+      next = completed = errors = progress = 0;
+      items = files.map((file, index) => ({file, name: file.name, index, cityId, date, status: 'queued', previous: 0, progress: 0, detail: '等待上传'}));
+      waiting = items.slice();
+      notify(null);
       run();
     },
     retry(index) {
       const item = items[index];
       if (item?.status !== 'error') return;
+      errors--;
+      item.progress = 0;
+      waiting.push(item);
       item.status = 'queued';
       item.detail = '等待重试';
-      update(items);
+      notify(item);
       run();
     }
   };

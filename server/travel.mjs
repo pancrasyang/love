@@ -89,32 +89,30 @@ function pageNumber(value) {
 }
 
 function cityData(body, existing) {
-  let name = field(body.name, 120, {required: true});
+  const name = field(body.name, 120, {required: true});
   let nameEn = field(body.name_en, 120);
-  let country = field(body.country_code, 2, {required: true});
-  let region = field(body.region, 120);
+  const country = field(body.country_code, 2, {required: true});
+  const region = field(body.region, 120);
   if (!/^[A-Z]{2}$/.test(country)) throw inputError('请选择所属国家或地区。');
   const longitude = coordinate(body.longitude, 180);
   const latitude = coordinate(body.latitude, 90);
   let match;
-  if (!existing) {
-    if (body.catalog_id != null) {
-      match = byCatalogId.get(body.catalog_id);
-      if (!match || match[3] !== country) throw inputError('城市搜索结果已经变化，请重新选择。');
-    } else {
-      const matches = [...new Set([name, nameEn].flatMap(value => catalogNames.get(country + ':' + normalizeCityName(value)) || []))];
-      const candidates = region ? matches.filter(row => normalizeCityName(row[4]) === normalizeCityName(region)) : matches;
-      const nearby = matches.filter(row => Math.abs(row[5] - longitude) < .35 && Math.abs(row[6] - latitude) < .35);
-      match = nearby.length === 1 ? nearby[0] : candidates.length === 1 ? candidates[0] : null;
-      if (!match && candidates.length > 1) throw inputError('有多座同名城市，请从搜索结果选择或填写所属地区。');
-    }
-    if (match) {
-      [, name, nameEn, country, region] = match;
-      name ||= nameEn;
-    }
+  // The catalog ID identifies a place. Its editable display name is independent.
+  const catalogId = body.catalog_id === undefined ? existing?.catalog_id : body.catalog_id;
+  if (catalogId != null) {
+    match = byCatalogId.get(catalogId);
+    if (!match || match[3] !== country) throw inputError('所属国家或地区已变化，请重新选择城市或手动录入。');
+    if (existing && existing.catalog_id === catalogId && existing.country_code !== country) throw inputError();
+  } else {
+    const matches = [...new Set([name, nameEn].flatMap(value => catalogNames.get(country + ':' + normalizeCityName(value)) || []))];
+    const candidates = region ? matches.filter(row => normalizeCityName(row[4]) === normalizeCityName(region)) : matches;
+    const nearby = matches.filter(row => Math.abs(row[5] - longitude) < .35 && Math.abs(row[6] - latitude) < .35);
+    match = nearby.length === 1 ? nearby[0] : candidates.length === 1 ? candidates[0] : null;
+    if (!match && candidates.length > 1) throw inputError('有多座同名城市，请从搜索结果选择或填写所属地区。');
+    if (match) nameEn ||= match[2];
   }
   return {
-    ...(existing ? {} : {catalog_id: match?.[0] ?? null}), name, name_en: nameEn,
+    catalog_id: match?.[0] ?? null, name, name_en: nameEn,
     country_code: country, region, longitude, latitude, first_date: date(body.first_date), description: field(body.description, 2000)
   };
 }
